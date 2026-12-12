@@ -1,7 +1,7 @@
-# LedgerDesk — Architecture Specification (Phase 7.5.2 Baseline)
+# LedgerDesk — Architecture Specification (Phase 7.5.3 Baseline)
 
-**Document ID:** `ARCH-SPEC-7.5.2`  
-**Status:** Authoritative Phase 7.5.2 Specification Baseline (Pending Final Documentation Review before M1)  
+**Document ID:** `ARCH-SPEC-7.5.3`  
+**Status:** Authoritative Phase 7.5.3 Specification Baseline (Incorporates `ARCH-01`: Reporting consumes Application query abstractions, zero direct DataAccess reference)  
 **Target Platform:** Windows Desktop — `.NET 10` (`net10.0-windows`), `WPF + MVVM`, `SQLite`  
 **Related Documents:** [ADR-001-v1-scope-and-po-decisions.md](../decisions/ADR-001-v1-scope-and-po-decisions.md), [ADR-002-architecture-and-toolchain.md](../decisions/ADR-002-architecture-and-toolchain.md), [clean-room-policy.md](../decisions/clean-room-policy.md), [backup-and-restore-spec.md](../database/backup-and-restore-spec.md), [v1-scope-and-delivery.md](../decisions/v1-scope-and-delivery.md)
 
@@ -64,23 +64,21 @@ This matrix supersedes earlier conflicting statements between Phase 7c and Phase
 |---|:---:|:---:|:---:|:---:|:---:|:---:|---|
 | **`LedgerDesk.Domain`** | — | | | | | | *None* (zero infrastructure dependencies) |
 | **`LedgerDesk.Calculations`** | X | — | | | | | *None* (pure BCL `decimal` math only) |
-| **`LedgerDesk.Application`** | X | X | — | | | | `Microsoft.Extensions.Logging.Abstractions`, validation abstractions |
+| **`LedgerDesk.Application`** | X | X | — | | | | `Microsoft.Extensions.Logging.Abstractions`, validation abstractions *(owns `IUnitOfWork`, repository interfaces, AND report query contracts + read-model DTOs per `ARCH-01`)* |
 | **`LedgerDesk.Persistence`** | X | | X *(implements `IUnitOfWork` & persistence contracts)* | — | | | `Microsoft.Data.Sqlite` |
-| **`LedgerDesk.DataAccess`** | X | | X *(implements repository & query contracts)* | X *(connection/UoW infra)* | — | | `Dapper` |
-| **`LedgerDesk.Reporting`** | X | X | X *(report DTOs & read contracts)* | | X *(read-only query access or via Application interfaces)* | — | `QuestPDF`, `ClosedXML` |
+| **`LedgerDesk.DataAccess`** | X | | X *(implements repository & report query contracts)* | X *(connection/UoW infra)* | — | | `Dapper` |
+| **`LedgerDesk.Reporting`** | X | X | X *(consumes report query contracts & read models — ZERO DataAccess/Dapper ref per `ARCH-01`)* | | | — | `QuestPDF`, `ClosedXML` |
 | **`LedgerDesk.Desktop`** *(Composition Root)* | X | | X | X *(Composition Root DI ONLY)* | X *(Composition Root DI ONLY)* | X | `WPF`, `CommunityToolkit.Mvvm`, `Microsoft.Extensions.DependencyInjection`, `Serilog` |
 
 ### Acyclicity Proof
-Topological layer order (strictly inward → outward):
+Topological layer order (strictly inward → outward; `Reporting` and `Persistence`/`DataAccess` are parallel outer adapters over `Application`, joined only at the `Desktop` Composition Root):
 1. `LedgerDesk.Domain`
 2. `LedgerDesk.Calculations`
-3. `LedgerDesk.Application`
-4. `LedgerDesk.Persistence`
-5. `LedgerDesk.DataAccess`
-6. `LedgerDesk.Reporting`
-7. `LedgerDesk.Desktop` (Composition Root)
+3. `LedgerDesk.Application` *(owns `IUnitOfWork`, repository contracts, and report query contracts + read models)*
+4. `LedgerDesk.Persistence` → `LedgerDesk.DataAccess` *(infrastructure adapters)* **║** `LedgerDesk.Reporting` *(presentation/export adapter)*
+5. `LedgerDesk.Desktop` *(Composition Root)*
 
-Zero circular references exist because `Domain`, `Calculations`, and `Application` never reference `Persistence`, `DataAccess`, `Reporting`, or `Desktop`.
+Zero circular references exist because `Domain`, `Calculations`, `Application`, and `Reporting` never reference `Persistence`, `DataAccess`, `Microsoft.Data.Sqlite`, or `Dapper`.
 
 ---
 
@@ -95,12 +93,12 @@ Zero circular references exist because `Domain`, `Calculations`, and `Applicatio
 1. **`LedgerDesk.Domain`:** Must NOT reference `Application`, `Persistence`, `DataAccess`, `Reporting`, `Desktop`, `Microsoft.Data.Sqlite`, `Dapper`, `QuestPDF`, `ClosedXML`, `WPF`, or `Serilog`.
 2. **`LedgerDesk.Calculations`:** Must NOT execute SQL, perform file I/O, read system clock (`DateTime.Now`/`UtcNow` — accept `DateOnly` as explicit parameters), or reference UI types.
 3. **`LedgerDesk.Application`:** Owns `IUnitOfWork`, repository interfaces, and application use-case orchestrators; must NOT import `Microsoft.Data.Sqlite` or `Dapper`.
-4. **`LedgerDesk.Reporting`:** Must NOT own accounting posting rules or re-implement GST/FIFO formulas; delegates calculations to `LedgerDesk.Calculations` and reads posted ledger/voucher projections.
+4. **`LedgerDesk.Reporting` (`ARCH-01`):** Must NOT own accounting posting rules, re-implement GST/FIFO formulas, or reference `LedgerDesk.DataAccess`, `LedgerDesk.Persistence`, `Dapper`, or `Microsoft.Data.Sqlite`. Consumes report query interfaces and read-model DTOs owned by `LedgerDesk.Application` and delegates pure math to `LedgerDesk.Calculations`.
 5. **`LedgerDesk.Persistence` Path Containment (`DB-01`):** All workspace, company, staging, `.pre-restore`, backup, and temporary paths MUST be derived from canonical 36-character lowercase UUID v4 identifiers and validated by a centralized `WorkspacePathGuard` enforcing OS canonical containment (`Path.GetFullPath`), same-volume NTFS placement, UNC/device rejection, and zero `FileAttributes.ReparsePoint` junctions/symlinks (see [backup-and-restore-spec.md §2](../database/backup-and-restore-spec.md)). SQLite `CHECK` constraints are defense-in-depth only and never replace OS path containment.
 
 ---
 
-## 6. Mandatory Automated Architecture Tests (`ARCH-TEST-01`–`05`)
+## 6. Mandatory Automated Architecture Tests (`ARCH-TEST-01`–`06`)
 
 Every build in `LedgerDesk.Desktop.Tests` (or a dedicated architecture test suite run by `dotnet test`) MUST enforce the following automated reflection / `NetArchTest` assertions:
 
@@ -111,11 +109,12 @@ Every build in `LedgerDesk.Desktop.Tests` (or a dedicated architecture test suit
 | `ARCH-TEST-03` | `LedgerDesk.Application` has **zero** references to `Persistence`, `DataAccess`, `Reporting`, `Desktop`, `Microsoft.Data.Sqlite`, or `Dapper`. | Dependency inversion |
 | `ARCH-TEST-04` | No type in `LedgerDesk.Desktop.ViewModels` or `LedgerDesk.Desktop.Views` references `LedgerDesk.Persistence`, `LedgerDesk.DataAccess`, `Microsoft.Data.Sqlite`, or `Dapper` (neither via fields, constructor parameters, properties, nor method bodies). | Composition Root containment |
 | `ARCH-TEST-05` | No monetary, quantity, or tax property in `LedgerDesk.Domain` or `LedgerDesk.Calculations` uses `float` or `double`. | Numeric safety (`G2`) |
+| `ARCH-TEST-06` | (`ARCH-01`) `LedgerDesk.Reporting` assembly has **zero** references to `LedgerDesk.DataAccess`, `LedgerDesk.Persistence`, `LedgerDesk.Desktop`, `Dapper`, or `Microsoft.Data.Sqlite`. | Clean Reporting boundary |
 
 ---
 
 ## 7. Open Conditions Before Milestone 1 Exit
 
-1. **`ARCH-ENV-01` (Toolchain Verification):** Host machine currently has `.NET SDK 11.0.100` alongside `Microsoft.WindowsDesktop.App 10.0.15` runtime and `10.0.15` reference packs (no `10.0.x` SDK installed). Empirical compilation and `dotnet test` execution targeting `net10.0-windows` under SDK `11.0.100` remain **NOT VERIFIED** until Milestone 1 builds and executes the empty solution scaffold.
-2. **Test Enforcement:** `ARCH-TEST-01` through `ARCH-TEST-05` must be implemented and passing as a Milestone 1 exit gate.
+1. **`ARCH-ENV-01` (Toolchain Verification):** Host machine has `.NET SDK 11.0.100` alongside `Microsoft.WindowsDesktop.App 10.0.15` runtime and `10.0.15` reference packs (`Microsoft.NETCore.App.Ref 10.0.15`, `Microsoft.WindowsDesktop.App.Ref 10.0.15`). During Phase 7.5.3, an isolated disposable `%TEMP%` minimal `net10.0-windows` WPF (`UseWPF=true`) probe built cleanly (`0` warnings, `0` errors, exit code `0`, temp directory deleted). Full multi-project `LedgerDesk.sln` compilation, NuGet restore, `global.json` pinning, and `dotnet test` execution remain mandatory Milestone 1 exit checks.
+2. **Test Enforcement:** `ARCH-TEST-01` through `ARCH-TEST-06` must be implemented and passing as a Milestone 1 exit gate.
 

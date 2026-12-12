@@ -1,10 +1,15 @@
 -- ============================================================================
--- LedgerDesk — Phase 7.5.2 Registry Database Schema (registry.db)
--- Document ID : DB-REG-7.5.2
+-- LedgerDesk — Phase 7.5.3 Registry Database Schema (registry.db)
+-- Document ID : DB-REG-7.5.3
 -- Tables      : 3 (schema_migrations, companies, workspace_operations_log)
 -- Triggers    : 6 (migration immutability, company ID/path immutability,
 --                  workspace_operations_log insert guard, state-machine
 --                  transition guard & identity freeze, append-only delete guard)
+--
+-- Phase 7.5.3 Corrections Applied:
+--   - BKP-13: Added destination_archive_path (mandatory & immutable for Backup)
+--             and ArchiveStaged state to close the post-move/pre-Completed
+--             backup crash window cleanly with deterministic startup recovery.
 --
 -- Phase 7.5.2 Corrections Applied:
 --   - DB-01 : Replaced weak wildcard GLOB with exact 36-character per-position
@@ -105,6 +110,7 @@ CREATE TABLE workspace_operations_log (
     operation_type        TEXT    NOT NULL CHECK (operation_type IN ('Backup', 'Restore')),
     state                 TEXT    NOT NULL CHECK (state IN (
                               'Staged',
+                              'ArchiveStaged',
                               'Quiesced',
                               'LiveBackedUp',
                               'TargetReplaced',
@@ -115,7 +121,7 @@ CREATE TABLE workspace_operations_log (
                               'Failed',
                               'ManualRecoveryRequired'
                           )),
-    -- 64-character lowercase SHA-256 hex digest of the .abak archive (mandatory at Staged for Restore)
+    -- 64-character lowercase SHA-256 hex digest of the .abak archive (mandatory at Staged for Restore; at ArchiveStaged/Completed for Backup)
     archive_sha256        TEXT    NULL
                           CHECK (
                               archive_sha256 IS NULL
@@ -128,6 +134,15 @@ CREATE TABLE workspace_operations_log (
                           CHECK (
                               (operation_type = 'Backup' AND pre_restore_rel_path IS NULL)
                               OR (operation_type = 'Restore' AND pre_restore_rel_path = ('.pre-restore/' || operation_uuid))
+                          ),
+    -- Final destination archive path for Backup operations (mandatory & immutable; enables BKP-13 crash recovery)
+    destination_archive_path TEXT NULL
+                          CHECK (
+                              (operation_type = 'Restore' AND destination_archive_path IS NULL)
+                              OR (operation_type = 'Backup'
+                                  AND destination_archive_path IS NOT NULL
+                                  AND length(trim(destination_archive_path)) >= 5
+                                  AND destination_archive_path NOT LIKE '%..%')
                           ),
     details_json          TEXT    NOT NULL DEFAULT '{}',
     started_at            TEXT    NOT NULL CHECK (length(trim(started_at)) >= 19),
@@ -166,6 +181,7 @@ BEGIN
         OR OLD.target_company_id <> NEW.target_company_id
         OR OLD.staging_rel_path <> NEW.staging_rel_path
         OR OLD.pre_restore_rel_path IS NOT NEW.pre_restore_rel_path
+        OR OLD.destination_archive_path IS NOT NEW.destination_archive_path
         OR OLD.started_at <> NEW.started_at
         OR (OLD.archive_sha256 IS NOT NULL AND OLD.archive_sha256 IS NOT NEW.archive_sha256)
     THEN RAISE(ABORT, 'WOP_IDENTITY_IMMUTABLE: Operation identity, type, target, archive hash, paths, and started_at are immutable.') END;
@@ -181,9 +197,12 @@ BEGIN
     SELECT CASE WHEN OLD.state IN ('Completed', 'RolledBack', 'Failed', 'ManualRecoveryRequired')
         THEN RAISE(ABORT, 'WOP_TERMINAL_IMMUTABLE: Terminal workspace operation states cannot transition further.') END;
 
-    -- 4. Backup permitted transitions: Staged -> Completed | Failed
+    -- 4. Backup permitted transitions (BKP-13 crash-recoverable backup lifecycle):
+    --    Staged -> ArchiveStaged | Completed (verified startup recovery only) | Failed
+    --    ArchiveStaged -> Completed | Failed
     SELECT CASE WHEN OLD.operation_type = 'Backup' AND NOT (
-        OLD.state = 'Staged' AND NEW.state IN ('Completed', 'Failed')
+        (OLD.state = 'Staged'        AND NEW.state IN ('ArchiveStaged', 'Completed', 'Failed'))
+        OR (OLD.state = 'ArchiveStaged' AND NEW.state IN ('Completed', 'Failed'))
     ) THEN RAISE(ABORT, 'WOP_INVALID_TRANSITION: Invalid Backup state transition.') END;
 
     -- 5. Restore permitted transitions (forward state machine + documented startup recovery transitions only)
@@ -196,9 +215,9 @@ BEGIN
         OR (OLD.state = 'RollbackInProgress' AND NEW.state IN ('RollbackInProgress', 'RolledBack', 'ManualRecoveryRequired'))
     ) THEN RAISE(ABORT, 'WOP_INVALID_TRANSITION: Invalid or skipped Restore state transition.') END;
 
-    -- 6. Backup Completed requires non-null SHA-256
-    SELECT CASE WHEN OLD.operation_type = 'Backup' AND NEW.state = 'Completed' AND NEW.archive_sha256 IS NULL
-        THEN RAISE(ABORT, 'WOP_ARCHIVE_HASH_REQUIRED: Completed Backup must record archive_sha256.') END;
+    -- 6. Backup ArchiveStaged / Completed requires non-null SHA-256
+    SELECT CASE WHEN OLD.operation_type = 'Backup' AND NEW.state IN ('ArchiveStaged', 'Completed') AND NEW.archive_sha256 IS NULL
+        THEN RAISE(ABORT, 'WOP_ARCHIVE_HASH_REQUIRED: ArchiveStaged or Completed Backup must record archive_sha256.') END;
 END;
 
 CREATE TRIGGER trg_workspace_ops_no_delete

@@ -1,8 +1,8 @@
-# LedgerDesk — Crash-Recoverable Backup, Restore & Path Security Specification (Phase 7.5.2 Baseline)
+# LedgerDesk — Crash-Recoverable Backup, Restore & Path Security Specification (Phase 7.5.3 Baseline)
 
-**Document ID:** `BKP-SPEC-7.5.2`  
+**Document ID:** `BKP-SPEC-7.5.3`  
 **Gate Coverage:** `G3` (SQLite Database Operations), `G9` (Delivery Readiness)  
-**Status:** Authoritative Design Specification — **Requires Executable Integration & Fault-Injection Verification (`BKP-FI-01`–`12`) in Milestone 3**  
+**Status:** Authoritative Design Specification — **Requires Executable File-Backed Integration & Fault-Injection Verification (`BKP-FI-01`–`15`) in Milestone 3**  
 **Related Documents:** [registry-schema.sql](./registry-schema.sql), [company-schema.sql](./company-schema.sql), [architecture-specification.md](../architecture/architecture-specification.md), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md)
 
 ---
@@ -56,18 +56,45 @@ User input or backup manifest strings MUST NEVER directly specify filesystem pat
 
 ---
 
-## 3. Consistent Workspace Backup Protocol (`BKP-RULE-03`)
+## 3. Crash-Recoverable Workspace Backup Protocol (`BKP-RULE-03`, `BKP-13`)
+
+Because `registry.db`, `company.db`, and the final `.abak` file are separate artifacts, backup MUST also be crash-recoverable (including when the process terminates after writing the final `.abak` and removing `.staging/`, before updating `workspace_operations_log` to `Completed`):
+
+### 3.1 Forward Backup State Machine
+```text
+Idle ──► Staged ──► ArchiveStaged ──► Completed
+```
 
 1. **Acquire Exclusive Lock:** Acquire in-process exclusive company/workspace lock + OS single-instance named mutex so neither `company.db` nor its `companies` row in `registry.db` can mutate during backup.
-2. **Create Journal Entry (`Staged`):** Generate `operation_uuid` (UUID v4) and insert `workspace_operations_log(operation_uuid, company_id = id, target_company_id = id, operation_type = 'Backup', state = 'Staged', staging_rel_path = '.staging/' || uuid)`.
-3. **Online Backup Snapshot:** Run `SqliteConnection.BackupDatabase` from live `company.db` to `.staging/<op_uuid>/company.db` (produces a self-contained single-file snapshot independent of live `-wal`).
-4. **Verify Snapshot Integrity:** Open staged `company.db` read-only (`Pooling=False`) and assert `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = 0` rows.
-5. **Snapshot Matching Registry Entry:** While still holding the exclusive lock, read the `companies` row and serialize `registry_entry.json` (including `company_id`, `company_name`, `database_path`, `created_at`).
-6. **Package, Hash & Finalize:**
-   - Compute 64-char lowercase SHA-256 of `company.db` and `registry_entry.json`.
-   - Write `manifest.json` (`formatVersion`, `appVersion`, `companySchemaVersion`, `registrySchemaVersion`, `companyId`, `createdAtUtc`, `companyDbSha256`, `registryEntrySha256`).
-   - Build `.staging/<op_uuid>/backup.abak.tmp`, flush to disk (`Flush(flushToDisk: true)`), compute `archive_sha256`, move to destination `.abak`, delete `.staging/<op_uuid>/`, and update `workspace_operations_log` to `state = 'Completed'` with `archive_sha256`.
-   - On any failure before completion: log error via Serilog, remove `.staging/<op_uuid>/`, and transition journal `Staged -> Failed` (error details in `details_json`).
+2. **Validate Destination Path & Create Journal Entry (`Staged`):**
+   - Validate `destination_archive_path` via `WorkspacePathGuard` (local non-reparse-point file path, no `..`, no UNC/device path).
+   - Generate `operation_uuid` (UUID v4) and insert `workspace_operations_log(operation_uuid, company_id = id, target_company_id = id, operation_type = 'Backup', state = 'Staged', staging_rel_path = '.staging/' || uuid, destination_archive_path = validatedDestPath)`.
+3. **Online Backup Snapshot & Verification:**
+   - Run `SqliteConnection.BackupDatabase` from live `company.db` to `.staging/<op_uuid>/company.db`.
+   - Open staged `company.db` read-only (`Pooling=False`) and assert `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = 0` rows.
+   - While still holding the exclusive lock, read the matching `companies` row from `registry.db` and serialize `registry_entry.json`.
+4. **Build `.abak.tmp`, Compute SHA-256 & Checkpoint (`ArchiveStaged`):**
+   - Compute 64-char lowercase SHA-256 of `company.db` and `registry_entry.json`; write `manifest.json` (`formatVersion`, `appVersion`, `companySchemaVersion`, `registrySchemaVersion`, `companyId`, `createdAtUtc`, `companyDbSha256`, `registryEntrySha256`).
+   - Package into `.staging/<op_uuid>/backup.abak.tmp`, flush to disk (`Flush(flushToDisk: true)`), compute `archive_sha256`.
+   - Update `workspace_operations_log SET state = 'ArchiveStaged', archive_sha256 = @sha, updated_at = @utc` **BEFORE** moving the archive to `destination_archive_path` and deleting `.staging/<op_uuid>/`.
+5. **Move to Destination, Clean Staging & Finalize (`Completed`):**
+   - Move `.staging/<op_uuid>/backup.abak.tmp` to `destination_archive_path` (flushed to disk).
+   - Remove `.staging/<op_uuid>/`.
+   - Update `workspace_operations_log SET state = 'Completed', updated_at = @utc`.
+   - On any exception prior to moving the final archive: log error via Serilog, remove `.staging/<op_uuid>/`, and transition journal `-> Failed` (details in `details_json`).
+
+### 3.2 Deterministic Backup Startup Crash Recovery (`BKP-13`)
+On every startup, `WorkspaceRecoveryService` also inspects any non-terminal `operation_type = 'Backup'` row (`state IN ('Staged', 'ArchiveStaged')`):
+
+1. **Check `destination_archive_path`:**
+   - **Case A — Final `.abak` exists at `destination_archive_path` (exact `BKP-13` crash window: archive created + staging removed, journal not yet `Completed`):**
+     1. Compute actual SHA-256 of `destination_archive_path`. If `archive_sha256` was already persisted (`ArchiveStaged`), require exact match!
+     2. Validate ZIP entry allowlist (`manifest.json`, `company.db`, `registry_entry.json`), parse `manifest.json`, verify `manifest.companyId == target_company_id`, verify internal SHA-256 of `company.db` and `registry_entry.json`, extract `company.db` to an isolated temp verification dir and verify `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = 0` (then delete only the temp verification dir).
+     3. **If demonstrably valid:** Delete any leftover `.staging/<op_uuid>/`, persist verified `archive_sha256` (if previously `NULL`), and finalize `workspace_operations_log SET state = 'Completed'`. **Never delete the valid `.abak`!**
+     4. **If invalid / truncated / checksum mismatch / corrupt:** **NEVER silently delete an unknown file and NEVER mark `Completed`!** Quarantine the invalid artifact to `<WorkspaceRoot>\.quarantine\<op_uuid>.corrupt.abak` (or record its untouched path & failure reason in `details_json` if quarantine move fails), clean `.staging/<op_uuid>/`, and transition journal `-> Failed`.
+   - **Case B — `destination_archive_path` does NOT exist:**
+     - Backup was interrupted before writing the final archive. Clean `.staging/<op_uuid>/` and transition journal `-> Failed` (`BackupInterruptedBeforeMove`).
+2. **Idempotency:** Once finalized to `Completed` or `Failed` (terminal states), repeated startup recovery passes are strict no-ops and never alter or delete the valid `.abak`.
 
 ---
 
@@ -119,7 +146,7 @@ On **every application startup**, BEFORE opening any company UI or enabling user
 
 ---
 
-## 5. Complete Fault-Injection Verification Matrix (`BKP-FI-01`–`12`, Milestone 3)
+## 5. Complete Fault-Injection Verification Matrix (`BKP-FI-01`–`15`, Milestone 3)
 
 | Test ID | Simulated Failure / Adversarial Condition | Expected Verified Outcome |
 |---|---|---|
@@ -134,4 +161,7 @@ On **every application startup**, BEFORE opening any company UI or enabling user
 | **`BKP-FI-09`** | Locked file inside `.pre-restore/<op_uuid>/` causes cleanup deletion failure after `RegistryCommitted` | State remains `RegistryCommitted` (logged warning, live restored DB intact); subsequent restart completes cleanup → `Completed`. |
 | **`BKP-FI-10`** | Archive `manifest.companyId` disagrees with `registry_entry.json` or target `company.db` is corrupt at `RegistryCommitted` | Rejected at `Staged` (manifest mismatch) or escalates to `ManualRecoveryRequired` preserving `.pre-restore` (never deletes only recoverable copy). |
 | **`BKP-FI-11`** | Second concurrent Backup/Restore launched for same `target_company_id` while first is non-terminal | Rejected immediately by `uq_workspace_ops_single_active_per_company` (and exclusive lock). |
-| **`BKP-FI-12`** | Attempted skipped transition (`Staged -> Completed`, `TargetReplaced -> Completed`), backward transition (`RegistryCommitted -> RolledBack`), or mutating `operation_uuid`/`target_company_id`/`staging_rel_path` | Rejected immediately by `trg_workspace_ops_transition_guard` (`WOP_INVALID_TRANSITION` / `WOP_IDENTITY_IMMUTABLE`). |
+| **`BKP-FI-12`** | Attempted skipped transition (`Staged -> Completed`, `TargetReplaced -> Completed`), backward transition (`RegistryCommitted -> RolledBack`), or mutating `operation_uuid`/`target_company_id`/`staging_rel_path`/`destination_archive_path` | Rejected immediately by `trg_workspace_ops_transition_guard` (`WOP_INVALID_TRANSITION` / `WOP_IDENTITY_IMMUTABLE`). |
+| **`BKP-FI-13`** | **(`BKP-13`)** Process crashes *after* final valid `.abak` is moved to `destination_archive_path` and `.staging/` is removed, *before* journal updates to `Completed` | Startup recovery detects `destination_archive_path`, validates ZIP allowlist + manifest + SHA-256 + SQLite integrity/FK checks, preserves the valid `.abak`, and finalizes journal `-> Completed`. |
+| **`BKP-FI-14`** | **(`BKP-13`)** Process crashes at same window with truncated/corrupt/checksum-mismatched `.abak` at `destination_archive_path` | Startup recovery refuses `Completed`, quarantines invalid artifact safely to `.quarantine/<op_uuid>.corrupt.abak` (with diagnostics in `details_json`), cleans `.staging/`, and transitions journal `-> Failed`. |
+| **`BKP-FI-15`** | **(`BKP-13`)** Startup recovery executes multiple times after `BKP-FI-13` finalization (or retries after transient recovery interruption) | Strictly idempotent: valid `.abak` is untouched and never deleted; terminal `Completed` row remains unchanged. |

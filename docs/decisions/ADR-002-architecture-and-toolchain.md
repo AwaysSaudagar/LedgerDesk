@@ -17,23 +17,24 @@ Two architectural and toolchain items required an explicit decision prior to Mil
 
 ## 2. Decisions
 
-### 2.1 Interface Ownership (`ARCH-DEC-01`)
-- **`IUnitOfWork` and core repository interfaces belong to `LedgerDesk.Application`** (under `LedgerDesk.Application.Abstractions`).
+### 2.1 Interface Ownership & Reporting Boundary (`ARCH-DEC-01`, `ARCH-01`)
+- **`IUnitOfWork`, core repository interfaces, AND report query contracts + read-model DTOs belong to `LedgerDesk.Application`** (under `LedgerDesk.Application.Abstractions` and `LedgerDesk.Application.Reporting`).
 - **`LedgerDesk.Domain`** contains pure entities, value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), enums, and domain invariants, with **zero** project references and zero infrastructure dependencies.
 - **`LedgerDesk.Persistence`** references `LedgerDesk.Domain` and `LedgerDesk.Application` to implement `IUnitOfWork`, connection management, migrations, and crash-recoverable backup/restore.
-- **`LedgerDesk.DataAccess`** references `LedgerDesk.Domain`, `LedgerDesk.Application`, and `LedgerDesk.Persistence` to implement Dapper repositories and read queries.
+- **`LedgerDesk.DataAccess`** references `LedgerDesk.Domain`, `LedgerDesk.Application`, and `LedgerDesk.Persistence` to implement Dapper repositories and report query interfaces.
+- **`LedgerDesk.Reporting`** references ONLY `LedgerDesk.Domain`, `LedgerDesk.Calculations`, and `LedgerDesk.Application` (+ `QuestPDF`, `ClosedXML`) — **zero direct reference to `LedgerDesk.DataAccess`, `LedgerDesk.Persistence`, `Dapper`, or `Microsoft.Data.Sqlite`**.
 - **`LedgerDesk.Desktop`** is the sole Composition Root; DI wiring is isolated in `LedgerDesk.Desktop/Composition/`. ViewModels and Views must never reference `Persistence`, `DataAccess`, `Microsoft.Data.Sqlite`, or `Dapper`.
-- Automated architecture tests (`ARCH-TEST-01`–`05`) are mandatory in Milestone 1.
+- Automated architecture tests (`ARCH-TEST-01`–`06`) are mandatory in Milestone 1.
 
 ### 2.2 Target Framework & SDK Policy (`ARCH-DEC-02`)
 - **Production Target Framework:** `.NET 10` (`net10.0-windows` for `LedgerDesk.Desktop` and `LedgerDesk.Desktop.Tests`; `net10.0` for non-UI class libraries and non-UI test projects, or `net10.0-windows` where Windows-specific APIs are explicitly required).
-- **Pre-M1 Verification Status:** `net10.0-windows` WPF compilation and xUnit test execution under `.NET SDK 11.0.100` are currently **`NOT VERIFIED`** (read-only preflight prohibited scaffolding/building).
-- **Mandatory Milestone 1 Exit Check:** Before Milestone 1 closes, verify clean `dotnet build` and `dotnet test` targeting `net10.0-windows` on the host machine and commit an explicit `global.json` (either pinning installed SDK `11.0.100` with roll-forward policy or adopting an installed `.NET 10` LTS SDK if the developer elects to install one).
+- **Phase 7.5.3 Empirical Build Probe (`PASSED`):** An isolated disposable `%TEMP%` minimal `net10.0-windows` WPF (`UseWPF=true`, zero NuGet packages) build under host `.NET SDK 11.0.100` succeeded (`0` warnings, `0` errors, exit code `0`; temp folder deleted). Full multi-project `LedgerDesk.sln` compilation and xUnit test execution remain **Not Executed** until Milestone 1 scaffolding is authorized.
+- **Mandatory Milestone 1 Exit Check:** Before Milestone 1 closes, verify clean `dotnet build` and `dotnet test` targeting `net10.0-windows` across all 10 projects on the host machine and commit an explicit `global.json` (either pinning installed SDK `11.0.100` with explicit roll-forward policy or adopting an installed `.NET 10` LTS SDK if the developer elects to install one).
 
 ---
 
 ## 3. Consequences
 
-- Resolves `AUD-ARCH-02` permanently with a verified acyclic dependency graph (`Domain` → `Calculations` → `Application` → `Persistence` → `DataAccess` → `Reporting` → `Desktop`).
-- Prevents infrastructure leakage into `Domain`, `Calculations`, `Application`, and WPF `ViewModels` via automated test enforcement.
+- Resolves `AUD-ARCH-02` and `ARCH-01` permanently with a verified acyclic dependency graph (`Domain` → `Calculations` → `Application` → `{Persistence → DataAccess} ║ {Reporting}` → `Desktop`).
+- Prevents infrastructure leakage into `Domain`, `Calculations`, `Application`, `Reporting`, and WPF `ViewModels` via automated test enforcement (`ARCH-TEST-01`–`06`).
 

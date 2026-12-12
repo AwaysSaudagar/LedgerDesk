@@ -1,19 +1,20 @@
-# LedgerDesk — Authoritative Test Fixtures & Regression Catalog (Phase 7.5.2 Baseline)
+# LedgerDesk — Authoritative Test Fixtures & Regression Catalog (Phase 7.5.3 Baseline)
 
-**Document ID:** `TEST-SPEC-7.5.2`  
+**Document ID:** `TEST-SPEC-7.5.3`  
 **Gate Coverage:** `G7` (Deterministic Test Fixtures)  
-**Status:** Authoritative Regression Baseline — Incorporates `DB-01`, `DB-02`, `DB-03`, `TAX-01`, `TAX-02`, `BKP-FI-01`–`12`, and `ADR-001` (`PO-1`–`PO-4`)  
-**Related Documents:** [numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md), [accounting-and-fifo-spec.md](../accounting/accounting-and-fifo-spec.md), [tax-and-statutory-spec.md](../accounting/tax-and-statutory-spec.md), [registry-schema.sql](../database/registry-schema.sql), [company-schema.sql](../database/company-schema.sql), [backup-and-restore-spec.md](../database/backup-and-restore-spec.md)
+**Status:** Authoritative Regression Baseline — Incorporates `TAX-03`, `TAX-04`, `TAX-05`, `TAX-06`, `BKP-13` (`BKP-FI-13`–`15`), `ARCH-01` (`ARCH-TEST-06`), `DB-01`–`03`, and `ADR-001` (`PO-1`–`PO-4`)  
+**Related Documents:** [numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md), [accounting-and-fifo-spec.md](../accounting/accounting-and-fifo-spec.md), [tax-and-statutory-spec.md](../accounting/tax-and-statutory-spec.md), [registry-schema.sql](../database/registry-schema.sql), [company-schema.sql](../database/company-schema.sql), [backup-and-restore-spec.md](../database/backup-and-restore-spec.md), [architecture-specification.md](../architecture/architecture-specification.md)
 
 ---
 
 ## 1. Execution Status Legend (Strict Honesty Policy)
 
 No fixture is marked `Passed` unless it was actually executed and observed:
-- **`Designed`** — Authored and algebraically checked on paper; not yet executed in code or SQLite.
-- **`Executed (In-Memory SQLite)` / `Passed (SQLite :memory:)`** — SQL constraint/trigger behavior executed and observed against transient Python SQLite `3.45.3` `:memory:` during Phase 7.5.2; still requires full C#/xUnit/file-backed SQLite execution in M2–M4.
-- **`Executed (Python Math)`** — Arithmetic independently verified in Python decimal during Phase 7.5; not yet executed in xUnit or against SQLite.
-- **`Passed` / `Failed` / `Blocked`** — Reserved for actual observed execution results.
+- **`Designed`** / **`Not executed`** — Authored and algebraically checked on paper; not yet executed in C#/.NET or SQLite.
+- **`Passed (File-Backed WAL SQLite)`** — SQL schema/trigger behavior executed and observed against a temporary file-backed WAL SQLite `3.45.3` database during Phase 7.5.3; still requires C#/.NET (`Microsoft.Data.Sqlite`) xUnit execution in M2–M4.
+- **`Passed (SQLite :memory:)`** — Executed and observed against transient SQLite `3.45.3` `:memory:` during Phase 7.5.2.
+- **`Executed (Python Math)`** — Arithmetic verified in Python decimal during Phase 7.5; not yet executed in xUnit or SQLite.
+- **`Passed` / `Failed` / `Blocked`** — Reserved strictly for observed execution results.
 
 ---
 
@@ -63,7 +64,7 @@ No fixture is marked `Passed` unless it was actually executed and observed:
 
 ---
 
-## 5. `DB-03` & Backup/Restore Fault-Injection Fixtures (`TST-DB03-*`, `BKP-FI-01`–`12`)
+## 5. `DB-03` & Backup/Restore Fault-Injection Fixtures (`TST-DB03-*`, `BKP-FI-01`–`15`)
 
 | Fixture ID | Scenario | Initial State | Operation | Expected Result & DB Behavior | Spec Ref | Current Status |
 |---|---|---|---|---|---|---|
@@ -78,7 +79,10 @@ No fixture is marked `Passed` unless it was actually executed and observed:
 | **`BKP-FI-09`** | Cleanup deletion fails after `RegistryCommitted` (locked `.pre-restore`) | `RegistryCommitted` + locked temp file | Startup cleanup attempt, then unlock & restart | Stays `RegistryCommitted` (`details_json` retry logged, live DB intact); next restart → `Completed` | `BKP-SPEC-7.5.2 §4.3` | **Passed (SQLite `:memory:` state transition)**; `Designed` for FS M3 |
 | **`BKP-FI-10`** | Registry vs. Company DB disagreement (`RegistryCommitted` with corrupt/missing target DB, or manifest mismatch) | `RegistryCommitted` + corrupted target DB + valid `.pre-restore` | Startup recovery | Preserves `.pre-restore` (NEVER deletes only recoverable copy); marks `ManualRecoveryRequired` | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
 | **`BKP-FI-11`** | Duplicate concurrent active restore/backup on same `target_company_id` | Active `Staged` op for `cid2` | Insert second active op for `cid2` | Rejected by `uq_workspace_ops_single_active_per_company` (`UNIQUE`) | `DB-REG-7.5.2` | **Passed (SQLite `:memory:`)** |
-| **`BKP-FI-12`** | Invalid/skipped state transitions, post-commit rollback, or mutating immutable journal fields | `Restore` op at `Staged`, `LiveBackedUp`, `RegistryCommitted`, `Completed` | Try `Staged->Completed`, `LiveBackedUp->RegistryCommitted`, `RegistryCommitted->RolledBack`, `Completed->Failed`, edit `archive_sha256`, `DELETE` | Every unauthorized transition/mutation/delete rejected by triggers | `DB-REG-7.5.2` | **Passed (SQLite `:memory:`)** |
+| **`BKP-FI-12`** | Invalid/skipped state transitions, post-commit rollback, or mutating immutable journal fields (`destination_archive_path`, `archive_sha256`, `staging_rel_path`) | `Restore` / `Backup` ops across states | Try skipped transitions, post-commit rollback, terminal edit, `destination_archive_path` mutation, `DELETE` | Every unauthorized transition/mutation/delete rejected by triggers | `DB-REG-7.5.3` | **Passed (File-Backed WAL SQLite)** |
+| **`BKP-FI-13`** | **(`BKP-13`)** Crash after final valid `.abak` moved to `destination_archive_path` and `.staging/` deleted, before journal `Completed` | `Backup` row in `ArchiveStaged` (or `Staged`), valid `.abak` at destination, `.staging` gone | Startup recovery (`WorkspaceRecoveryService`) | Detects final `.abak`, validates ZIP allowlist + manifest + SHA-256 + SQLite integrity/FK, preserves `.abak`, finalizes `-> Completed` | `BKP-SPEC-7.5.3 §3.2`, `DB-REG-7.5.3` | **Passed (File-Backed WAL SQLite journal/checksum)**; `Designed` for C# M3 |
+| **`BKP-FI-14`** | **(`BKP-13`)** Crash at same window with corrupt/truncated/checksum-mismatched `.abak` at `destination_archive_path` | `Backup` row in `Staged`/`ArchiveStaged`, truncated `.abak` on disk | Startup recovery | Refuses `Completed`, moves corrupt file safely to `.quarantine/<op_uuid>.corrupt.abak`, logs diagnostics, marks `Failed`; existing valid backups untouched | `BKP-SPEC-7.5.3 §3.2` | **Passed (File-Backed WAL SQLite journal/quarantine)**; `Designed` for C# M3 |
+| **`BKP-FI-15`** | **(`BKP-13`)** Repeated startup recovery invocations after `BKP-FI-13` finalization | `Backup` row already `Completed`, valid `.abak` on disk | Run startup recovery twice | Strictly idempotent no-op; valid `.abak` never deleted; terminal `Completed` row frozen (`WOP_TERMINAL_IMMUTABLE`) | `BKP-SPEC-7.5.3 §3.2` | **Passed (File-Backed WAL SQLite)**; `Designed` for C# M3 |
 
 ---
 
@@ -94,11 +98,13 @@ No fixture is marked `Passed` unless it was actually executed and observed:
 | **`TST-TDS-THRESH-01`** | Single-transaction vs. Annual Aggregate FY threshold crossing | `single = ₹30,000`, `aggregate = ₹1,00,000` (`FinancialYear`) | Post 4 invoices of `₹28,000` each in same FY (`₹28k`, `₹56k`, `₹84k`, `₹1,12k`) | First 3 invoices: `₹0` TDS; 4th invoice crosses `₹1,00,000` FY aggregate → triggers TDS per rule's `calculation_base` | Verified against `withholding_events` FY aggregation index | `TAX-SPEC-7.5.2 §5` | **`Designed`** (M2/M4) |
 | **`TST-TCS-HIST-206C1H`** | Historical `206C(1H)` (`ReceiptOnly`, `effective_to = 2025-03-31`) disabled from `2025-04-01` | Rule `effective_to = '2025-03-31'` | Receipt `₹11,800` on `2025-02-15` vs. receipt on `2025-04-05` | `2025-02-15` recognizes `₹11.80` TCS (`ReceiptOnly`); `2025-04-05` rejects applying `206C(1H)` per Finance Act 2025 omission | `WHT_RULE_EFFECTIVE_DATE_MISMATCH` blocks post-`2025-03-31` use | `TAX-SPEC-7.5.2 §4.3` | **`Designed`** (M2/M4) |
 | **`TST-TCS-394-01`** | Active TCS trigger distinction (`DebitOrReceiptEarlier` vs. `ReceiptOnly`) under `IT_ACT_2025` Sec `394(1)` | (A) Scrap rule (`DebitOrReceiptEarlier`); (B) Motor vehicle rule (`ReceiptOnly`) | Raise invoice on `2026-04-10`; receive 50% on `2026-04-15` & 50% on `2026-05-05` | (A) Scrap recognizes 100% TCS on invoice debit `2026-04-10` (due `2026-05-07`); receipts add `₹0`. (B) Motor vehicle recognizes `₹0` on invoice, 50% TCS on `2026-04-15` (due `2026-05-07`) and 50% on `2026-05-05` (due `2026-06-07`). | Enforced by rule `trigger_event_type` + `withholding_events` | `TAX-SPEC-7.5.2 §4.3` | **`Designed`** (M2/M4) |
-| **`TST-WHT-HIST-IMM`** | Historical rule immutability once referenced by posted event | Posted `withholding_events` referencing `r2025` | Attempt `UPDATE withholding_tax_rules SET rate_percentage_scaled = 50000` vs. closing `effective_to = '2027-03-31'` | Rate edit **rejected** (`WHT_RULE_IMMUTABLE`); closing `effective_to` + `is_active = 0` **allowed**; posted event retains exact original snapshot | Enforced by `trg_wht_rules_immutable_if_referenced_update` & `trg_wht_events_update_guard` | `DB-CMP-7.5.2`, `TAX-SPEC-7.5.2 §5` | **Passed (SQLite `:memory:`)** |
+| **`TST-WHT-HIST-IMM`** | **(`TAX-05`)** Exhaustive historical rule immutability once referenced by posted event | Posted `withholding_events` referencing `r_contr` | Attempt `UPDATE` on **every one of the 29 non-`is_active` columns** (incl. `effective_to`, `nature_classification`, `source_url`, `source_reference`, `review_status`, `reviewed_by`, `reviewed_at`, rates, thresholds, eligibility), plus `DELETE`; then retire `is_active: 1->0` and insert `rule_version = 2` | **All `29/29` column mutations & `DELETE` rejected** (`WHT_RULE_IMMUTABLE`); retirement `1->0` (and NOT `0->1`) + inserting new effective-dated `rule_version = 2` succeeds | Enforced by `trg_wht_rules_immutable_if_referenced_update` & `trg_wht_rules_no_delete_if_referenced` | `DB-CMP-7.5.3`, `TAX-SPEC-7.5.3 §5` | **Passed (File-Backed WAL SQLite, `29/29` cols verified)**; `Designed` for C# M4 |
+| **`TST-WHT-EVT-IMM`** | **(`TAX-03`)** Exhaustive posted `withholding_events` immutability across ALL 36 historical columns | Posted `withholding_events` row `we_a` | Attempt `UPDATE` on **every one of the 36 non-status columns** (amounts, bases, all 6 dates, all rule snapshots, keys, links) both in-place and during `Posted -> Reversed`, plus `DELETE`; then post append-only `Reversal` row & flip `Posted -> Reversed` | **All `36/36` column mutations (72 attempts) & `DELETE` rejected** (`WHT_IMMUTABLE`); pure status-only `Posted -> Reversed` + append-only reversal row succeeds | Enforced by `trg_wht_events_update_guard` & `trg_wht_events_no_delete` | `DB-CMP-7.5.3`, `TAX-SPEC-7.5.3 §4.2 #5` | **Passed (File-Backed WAL SQLite, `36/36` cols verified)**; `Designed` for C# M4 |
+| **`TST-WHT-MULTI-ALLOC`** | **(`TAX-04`)** Single payment allocated across 2 invoices with different applicable TDS rules (`393(1)` Contractor 2% + Professional 10%), plus duplicate block & reversal/reprocess | 2 posted purchase invoices (`PUR-A`, `PUR-B`), 1 posted payment (`PAY-01`) with 2 `payment_allocations` (`alloc_a`, `alloc_b`), 2 distinct rules (`r_contr`, `r_prof`) | (1) Post `Recognition` for `(PAY-01, alloc_a, r_contr)` (`₹100`) and `(PAY-01, alloc_b, r_prof)` (`₹500`); (2) Attempt duplicate on `(PAY-01, alloc_a, r_contr)` with different key; (3) Attempt mismatched `(PUR-A, alloc_b)`; (4) Reverse `we_a` & reprocess `Recognition` for `alloc_a` | (1) **Both legitimate events on same `payment_id` succeed**; (2) Duplicate rejected (`UNIQUE`); (3) Mismatched allocation rejected (`WHT_ALLOC_MISMATCH`); (4) Reversal + clean reprocessing succeeds | Enforced by `uq_wht_event_payment_alloc_rule_recognition`, `uq_wht_event_active_idempotency_key`, `trg_wht_events_insert_guard` | `DB-CMP-7.5.3`, `TAX-SPEC-7.5.3 §4.2 #4` | **Passed (File-Backed WAL SQLite)**; `Designed` for C# M4 |
 
 ---
 
 ## 7. Deferred & Standard Catalog Items
 
 - **`PAY-004` (Cheque bounce lifecycle):** **DEFERRED TO v2** per [ADR-001 `PO-1`](../decisions/ADR-001-v1-scope-and-po-decisions.md).
-- **`ARCH-TEST-01..05`**, **`DB-001..003`**, **`JRN-001..004`**, **`PAY-001..003`**, **`STK-001..004`**, **`TAX-001..002`**, **`FY-001..002`**, **`CMP-001`**, **`RPT-001..002`:** All remain mandatory automated xUnit verification gates across Milestones 1–4 (`Designed` until implemented in Phase 8).
+- **`ARCH-TEST-01..06`** *(incl. `ARCH-TEST-06` enforcing zero `Reporting -> DataAccess/Persistence/Dapper/SQLite` reference per `ARCH-01`)*, **`DB-001..003`**, **`JRN-001..004`**, **`PAY-001..003`**, **`STK-001..004`**, **`TAX-001..002`**, **`FY-001..002`**, **`CMP-001`**, **`RPT-001..002`:** Mandatory automated xUnit verification gates across Milestones 1–4 (`Not executed` / `Designed` until Phase 8).

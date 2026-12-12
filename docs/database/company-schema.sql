@@ -1,10 +1,25 @@
 -- ============================================================================
--- LedgerDesk — Phase 7.5.2 Company Database Schema (company.db)
--- Document ID : DB-CMP-7.5.2
+-- LedgerDesk — Phase 7.5.3 Company Database Schema (company.db)
+-- Document ID : DB-CMP-7.5.3
 -- Total Tables: 30 (27 core incl. structured withholding_tax_rules +
 --               withholding_events + 3 approved v1 extensions: bank_transfers,
 --               stock_adjustments, stock_adjustment_lines)
 -- PO-1 Clean  : ZERO payment_events, ZERO cheque_status, ZERO cheque modes/actions
+--
+-- Phase 7.5.3 Corrections Applied:
+--   - TAX-03: Full 36-column immutability freeze on Posted withholding_events
+--             (every financial, statutory, date, and rule-snapshot column frozen;
+--              only status Posted -> Reversed allowed alongside append-only reversal row).
+--   - TAX-04: Replaced overbroad (payment_id, tax_kind) unique index with
+--             payment_allocation_id + recognition_idempotency_key + scoped
+--             allocation/rule unique indexes so one payment allocated across
+--             multiple invoices with different TDS/TCS rules records all valid
+--             recognition events while blocking genuine duplicates.
+--   - TAX-05: Full 29-column freeze on referenced withholding_tax_rules
+--             (including effective_to, nature_classification, source_url,
+--              source_reference, review_status, reviewed_by, reviewed_at);
+--             only retirement is_active 1->0 is allowed; corrections require
+--             a new effective-dated rule version.
 --
 -- Phase 7.5.2 Corrections Applied:
 --   - DB-02 : Hardened stock_lots & stock_lot_allocations with insert source
@@ -1219,6 +1234,10 @@ CREATE TABLE withholding_events (
                                          )),
     voucher_id                           INTEGER NULL REFERENCES vouchers(voucher_id),
     payment_id                           INTEGER NULL REFERENCES payments(payment_id),
+    -- TAX-04: Links payment-triggered withholding to the exact invoice allocation when one payment spans multiple invoices/rules
+    payment_allocation_id                INTEGER NULL REFERENCES payment_allocations(allocation_id),
+    -- TAX-04: Deterministic statutory recognition unit idempotency key (unique across non-reversed rows)
+    recognition_idempotency_key          TEXT    NOT NULL CHECK (length(trim(recognition_idempotency_key)) >= 8),
     reversed_event_id                    INTEGER NULL REFERENCES withholding_events(withholding_event_id),
     journal_entry_id                     INTEGER NULL REFERENCES journal_entries(journal_entry_id),
     -- Separate statutory date columns (TAX-01: never collapse into voucher_date alone)
@@ -1250,17 +1269,26 @@ CREATE TABLE withholding_events (
     created_at                           TEXT    NOT NULL,
     posted_at                            TEXT    NULL,
     CHECK (voucher_id IS NOT NULL OR payment_id IS NOT NULL),
+    CHECK (payment_allocation_id IS NULL OR (payment_id IS NOT NULL AND voucher_id IS NOT NULL)),
     CHECK (event_kind <> 'Reversal' OR reversed_event_id IS NOT NULL)
 );
 
--- Prevent duplicate active Recognition for the same voucher + tax_kind or advance payment + tax_kind
-CREATE UNIQUE INDEX uq_wht_event_voucher_recognition
-    ON withholding_events (voucher_id, tax_kind)
-    WHERE voucher_id IS NOT NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
+-- TAX-04: Precise statutory recognition uniqueness (allows 1 payment across N invoices/rules; blocks genuine duplicates; allows reversal + reprocessing)
+CREATE UNIQUE INDEX uq_wht_event_active_idempotency_key
+    ON withholding_events (recognition_idempotency_key)
+    WHERE status <> 'Reversed';
 
-CREATE UNIQUE INDEX uq_wht_event_payment_recognition
-    ON withholding_events (payment_id, tax_kind)
-    WHERE payment_id IS NOT NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
+CREATE UNIQUE INDEX uq_wht_event_voucher_rule_recognition
+    ON withholding_events (voucher_id, tax_kind, withholding_rule_id)
+    WHERE voucher_id IS NOT NULL AND payment_id IS NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
+
+CREATE UNIQUE INDEX uq_wht_event_payment_alloc_rule_recognition
+    ON withholding_events (payment_id, payment_allocation_id, tax_kind, withholding_rule_id)
+    WHERE payment_allocation_id IS NOT NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
+
+CREATE UNIQUE INDEX uq_wht_event_unalloc_advance_rule_recognition
+    ON withholding_events (payment_id, tax_kind, withholding_rule_id)
+    WHERE payment_id IS NOT NULL AND voucher_id IS NULL AND payment_allocation_id IS NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
 
 CREATE TRIGGER trg_wht_events_insert_guard
 BEFORE INSERT ON withholding_events
@@ -1275,7 +1303,7 @@ BEGIN
         SELECT 1 FROM financial_years WHERE financial_year_id = NEW.financial_year_id
           AND (NEW.withholding_recognition_date < start_date OR NEW.withholding_recognition_date > end_date)
     ) THEN RAISE(ABORT, 'FY_DATE_RANGE: withholding_recognition_date must fall within the financial year date range.') END;
-    -- Enforce effective-date validity of selected rule on withholding_recognition_date!
+    -- Enforce effective-date validity of selected rule on withholding_recognition_date
     SELECT CASE WHEN NOT EXISTS (
         SELECT 1 FROM withholding_tax_rules r
         WHERE r.withholding_rule_id = NEW.withholding_rule_id
@@ -1283,8 +1311,17 @@ BEGIN
           AND NEW.withholding_recognition_date >= r.effective_from
           AND (r.effective_to IS NULL OR NEW.withholding_recognition_date <= r.effective_to)
     ) THEN RAISE(ABORT, 'WHT_RULE_EFFECTIVE_DATE_MISMATCH: Selected withholding rule is not effective on withholding_recognition_date.') END;
+    -- TAX-04: Validate payment_allocation_id matches payment_id and voucher_id on an active allocation
+    SELECT CASE WHEN NEW.payment_allocation_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM payment_allocations pa
+        WHERE pa.allocation_id = NEW.payment_allocation_id
+          AND pa.payment_id = NEW.payment_id
+          AND pa.voucher_id = NEW.voucher_id
+          AND pa.is_reversed = 0
+    ) THEN RAISE(ABORT, 'WHT_ALLOC_MISMATCH: payment_allocation_id must reference an active allocation matching payment_id and voucher_id.') END;
 END;
 
+-- TAX-03: COMPLETE immutability freeze on Posted/Reversed withholding_events (ALL 36 non-status columns frozen)
 CREATE TRIGGER trg_wht_events_update_guard
 BEFORE UPDATE ON withholding_events
 FOR EACH ROW
@@ -1293,10 +1330,13 @@ BEGIN
         SELECT 1 FROM financial_years
         WHERE financial_year_id IN (OLD.financial_year_id, NEW.financial_year_id) AND status = 'Locked'
     ) THEN RAISE(ABORT, 'FY_LOCKED: Cannot modify withholding event in a locked financial year.') END;
+    SELECT CASE WHEN OLD.status = 'Draft' AND NEW.status = 'Reversed'
+        THEN RAISE(ABORT, 'WHT_INVALID_TRANSITION: Draft withholding event cannot transition directly to Reversed.') END;
     SELECT CASE WHEN OLD.status = 'Reversed'
         THEN RAISE(ABORT, 'WHT_IMMUTABLE: Reversed withholding events are permanently immutable.') END;
     SELECT CASE WHEN OLD.status = 'Posted' AND NOT (
         NEW.status = 'Reversed'
+        AND OLD.withholding_event_id = NEW.withholding_event_id
         AND OLD.financial_year_id = NEW.financial_year_id
         AND OLD.party_id = NEW.party_id
         AND OLD.tax_kind = NEW.tax_kind
@@ -1304,13 +1344,35 @@ BEGIN
         AND OLD.source_event_kind = NEW.source_event_kind
         AND OLD.voucher_id IS NEW.voucher_id
         AND OLD.payment_id IS NEW.payment_id
+        AND OLD.payment_allocation_id IS NEW.payment_allocation_id
+        AND OLD.recognition_idempotency_key = NEW.recognition_idempotency_key
+        AND OLD.reversed_event_id IS NEW.reversed_event_id
+        AND OLD.journal_entry_id IS NEW.journal_entry_id
+        AND OLD.document_date IS NEW.document_date
+        AND OLD.posting_date = NEW.posting_date
+        AND OLD.statutory_credit_or_debit_date IS NEW.statutory_credit_or_debit_date
+        AND OLD.payment_or_receipt_date IS NEW.payment_or_receipt_date
         AND OLD.withholding_recognition_date = NEW.withholding_recognition_date
+        AND OLD.deposit_due_date = NEW.deposit_due_date
         AND OLD.withholding_rule_id = NEW.withholding_rule_id
+        AND OLD.rule_code_snapshot = NEW.rule_code_snapshot
+        AND OLD.statutory_regime_snapshot = NEW.statutory_regime_snapshot
+        AND OLD.section_code_snapshot = NEW.section_code_snapshot
+        AND OLD.table_item_ref_snapshot IS NEW.table_item_ref_snapshot
+        AND OLD.trigger_event_type_snapshot = NEW.trigger_event_type_snapshot
+        AND OLD.pan_condition_snapshot = NEW.pan_condition_snapshot
+        AND OLD.calculation_base_snapshot = NEW.calculation_base_snapshot
+        AND OLD.rounding_method_snapshot = NEW.rounding_method_snapshot
         AND OLD.rate_percentage_snapshot_scaled = NEW.rate_percentage_snapshot_scaled
+        AND OLD.rule_version_snapshot = NEW.rule_version_snapshot
+        AND OLD.gross_event_amount_money_scaled = NEW.gross_event_amount_money_scaled
+        AND OLD.taxable_base_money_scaled = NEW.taxable_base_money_scaled
+        AND OLD.already_withheld_base_money_scaled = NEW.already_withheld_base_money_scaled
+        AND OLD.net_withholding_base_money_scaled = NEW.net_withholding_base_money_scaled
         AND OLD.withholding_tax_money_scaled = NEW.withholding_tax_money_scaled
         AND OLD.created_at = NEW.created_at
         AND OLD.posted_at IS NEW.posted_at
-    ) THEN RAISE(ABORT, 'WHT_IMMUTABLE: Posted withholding_events cannot be edited; only Posted->Reversed is permitted.') END;
+    ) THEN RAISE(ABORT, 'WHT_IMMUTABLE: Posted withholding_events cannot be edited; only Posted->Reversed is permitted with all 36 historical columns unchanged.') END;
 END;
 
 CREATE TRIGGER trg_wht_events_no_delete
@@ -1321,35 +1383,45 @@ BEGIN
     SELECT RAISE(ABORT, 'WHT_IMMUTABLE: Posted or Reversed withholding_events cannot be deleted.');
 END;
 
--- TAX-02: Protect historical withholding_tax_rules from retroactive mutation once referenced!
+-- TAX-05: COMPLETE immutability freeze on referenced withholding_tax_rules (ALL 29 historical/provenance/date/review columns frozen; only retirement is_active 1->0 allowed)
 CREATE TRIGGER trg_wht_rules_immutable_if_referenced_update
 BEFORE UPDATE ON withholding_tax_rules
 FOR EACH ROW
 WHEN EXISTS (SELECT 1 FROM withholding_events WHERE withholding_rule_id = OLD.withholding_rule_id)
   OR EXISTS (SELECT 1 FROM vouchers WHERE tds_rule_id = OLD.withholding_rule_id OR tcs_rule_id = OLD.withholding_rule_id)
 BEGIN
-    SELECT CASE WHEN
-        OLD.rule_code <> NEW.rule_code
-        OR OLD.statutory_regime <> NEW.statutory_regime
-        OR OLD.tax_kind <> NEW.tax_kind
-        OR OLD.section_code <> NEW.section_code
-        OR OLD.table_item_ref IS NOT NEW.table_item_ref
-        OR OLD.effective_from <> NEW.effective_from
-        OR OLD.payer_eligibility <> NEW.payer_eligibility
-        OR OLD.payee_eligibility <> NEW.payee_eligibility
-        OR OLD.pan_condition <> NEW.pan_condition
-        OR OLD.trigger_event_type <> NEW.trigger_event_type
-        OR OLD.threshold_type <> NEW.threshold_type
-        OR OLD.threshold_aggregation_period <> NEW.threshold_aggregation_period
-        OR OLD.single_threshold_money_scaled <> NEW.single_threshold_money_scaled
-        OR OLD.aggregate_threshold_money_scaled <> NEW.aggregate_threshold_money_scaled
-        OR OLD.calculation_base <> NEW.calculation_base
-        OR OLD.rate_percentage_scaled <> NEW.rate_percentage_scaled
-        OR OLD.surcharge_applicable <> NEW.surcharge_applicable
-        OR OLD.cess_applicable <> NEW.cess_applicable
-        OR OLD.rounding_method <> NEW.rounding_method
-        OR OLD.rule_version <> NEW.rule_version
-    THEN RAISE(ABORT, 'WHT_RULE_IMMUTABLE: Referenced withholding rules cannot be altered retroactively; create a new effective-dated rule version instead.') END;
+    SELECT CASE WHEN NOT (
+        OLD.is_active = 1 AND NEW.is_active = 0
+        AND OLD.withholding_rule_id = NEW.withholding_rule_id
+        AND OLD.rule_code = NEW.rule_code
+        AND OLD.statutory_regime = NEW.statutory_regime
+        AND OLD.tax_kind = NEW.tax_kind
+        AND OLD.section_code = NEW.section_code
+        AND OLD.table_item_ref IS NEW.table_item_ref
+        AND OLD.nature_classification = NEW.nature_classification
+        AND OLD.effective_from = NEW.effective_from
+        AND OLD.effective_to IS NEW.effective_to
+        AND OLD.payer_eligibility = NEW.payer_eligibility
+        AND OLD.payee_eligibility = NEW.payee_eligibility
+        AND OLD.pan_condition = NEW.pan_condition
+        AND OLD.trigger_event_type = NEW.trigger_event_type
+        AND OLD.threshold_type = NEW.threshold_type
+        AND OLD.threshold_aggregation_period = NEW.threshold_aggregation_period
+        AND OLD.single_threshold_money_scaled = NEW.single_threshold_money_scaled
+        AND OLD.aggregate_threshold_money_scaled = NEW.aggregate_threshold_money_scaled
+        AND OLD.calculation_base = NEW.calculation_base
+        AND OLD.rate_percentage_scaled = NEW.rate_percentage_scaled
+        AND OLD.surcharge_applicable = NEW.surcharge_applicable
+        AND OLD.cess_applicable = NEW.cess_applicable
+        AND OLD.rounding_method = NEW.rounding_method
+        AND OLD.source_url = NEW.source_url
+        AND OLD.source_reference = NEW.source_reference
+        AND OLD.rule_version = NEW.rule_version
+        AND OLD.review_status = NEW.review_status
+        AND OLD.reviewed_by IS NEW.reviewed_by
+        AND OLD.reviewed_at IS NEW.reviewed_at
+        AND OLD.created_at = NEW.created_at
+    ) THEN RAISE(ABORT, 'WHT_RULE_IMMUTABLE: Referenced withholding rules are frozen across all statutory, date, provenance, and review fields; only retirement (is_active 1->0) is permitted — create a new effective-dated rule version instead.') END;
 END;
 
 CREATE TRIGGER trg_wht_rules_no_delete_if_referenced
