@@ -1,9 +1,9 @@
-# LedgerDesk — Architecture Specification (Phase 7.5.1 Baseline)
+# LedgerDesk — Architecture Specification (Phase 7.5.2 Baseline)
 
-**Document ID:** `ARCH-SPEC-7.5.1`  
-**Status:** Authoritative Phase 7.5.1 Specification Baseline (Pending Final Documentation Review before M1)  
+**Document ID:** `ARCH-SPEC-7.5.2`  
+**Status:** Authoritative Phase 7.5.2 Specification Baseline (Pending Final Documentation Review before M1)  
 **Target Platform:** Windows Desktop — `.NET 10` (`net10.0-windows`), `WPF + MVVM`, `SQLite`  
-**Related Documents:** [ADR-001-v1-scope-and-po-decisions.md](../decisions/ADR-001-v1-scope-and-po-decisions.md), [ADR-002-architecture-and-toolchain.md](../decisions/ADR-002-architecture-and-toolchain.md), [clean-room-policy.md](../decisions/clean-room-policy.md), [v1-scope-and-delivery.md](../decisions/v1-scope-and-delivery.md)
+**Related Documents:** [ADR-001-v1-scope-and-po-decisions.md](../decisions/ADR-001-v1-scope-and-po-decisions.md), [ADR-002-architecture-and-toolchain.md](../decisions/ADR-002-architecture-and-toolchain.md), [clean-room-policy.md](../decisions/clean-room-policy.md), [backup-and-restore-spec.md](../database/backup-and-restore-spec.md), [v1-scope-and-delivery.md](../decisions/v1-scope-and-delivery.md)
 
 ---
 
@@ -96,6 +96,7 @@ Zero circular references exist because `Domain`, `Calculations`, and `Applicatio
 2. **`LedgerDesk.Calculations`:** Must NOT execute SQL, perform file I/O, read system clock (`DateTime.Now`/`UtcNow` — accept `DateOnly` as explicit parameters), or reference UI types.
 3. **`LedgerDesk.Application`:** Owns `IUnitOfWork`, repository interfaces, and application use-case orchestrators; must NOT import `Microsoft.Data.Sqlite` or `Dapper`.
 4. **`LedgerDesk.Reporting`:** Must NOT own accounting posting rules or re-implement GST/FIFO formulas; delegates calculations to `LedgerDesk.Calculations` and reads posted ledger/voucher projections.
+5. **`LedgerDesk.Persistence` Path Containment (`DB-01`):** All workspace, company, staging, `.pre-restore`, backup, and temporary paths MUST be derived from canonical 36-character lowercase UUID v4 identifiers and validated by a centralized `WorkspacePathGuard` enforcing OS canonical containment (`Path.GetFullPath`), same-volume NTFS placement, UNC/device rejection, and zero `FileAttributes.ReparsePoint` junctions/symlinks (see [backup-and-restore-spec.md §2](../database/backup-and-restore-spec.md)). SQLite `CHECK` constraints are defense-in-depth only and never replace OS path containment.
 
 ---
 

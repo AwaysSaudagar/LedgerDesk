@@ -1,61 +1,85 @@
-# LedgerDesk — Crash-Recoverable Backup & Restore Specification (Phase 7.5.1 Baseline)
+# LedgerDesk — Crash-Recoverable Backup, Restore & Path Security Specification (Phase 7.5.2 Baseline)
 
-**Document ID:** `BKP-SPEC-7.5.1`  
+**Document ID:** `BKP-SPEC-7.5.2`  
 **Gate Coverage:** `G3` (SQLite Database Operations), `G9` (Delivery Readiness)  
-**Status:** Authoritative Design Specification — **Requires Fault-Injection Verification (`BKP-FI-01`–`07`) in Milestone 3**  
-**Related Documents:** [registry-schema.sql](./registry-schema.sql), [company-schema.sql](./company-schema.sql), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md)
+**Status:** Authoritative Design Specification — **Requires Executable Integration & Fault-Injection Verification (`BKP-FI-01`–`12`) in Milestone 3**  
+**Related Documents:** [registry-schema.sql](./registry-schema.sql), [company-schema.sql](./company-schema.sql), [architecture-specification.md](../architecture/architecture-specification.md), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md)
 
 ---
 
 ## 1. Core Architectural Reality (`BKP-RULE-01`)
 
 > [!IMPORTANT]
-> **Two Separate SQLite Databases + Filesystem Renames Are NOT One Atomic Transaction.**
-> LedgerDesk maintains two physically separate SQLite databases (`registry.db` and `Companies/<company_id>/company.db`, each with `-wal` and `-shm` sidecar files) plus NTFS filesystem directories. No SQLite transaction can atomically commit writes across two separate databases and filesystem renames as one indivisible operation.
+> **Two Separate SQLite Databases + Filesystem Operations Are NOT One Atomic Transaction.**
+> LedgerDesk maintains `registry.db`, isolated per-company `Companies/<company_id>/company.db` files (each with `-wal` and `-shm` sidecars), and NTFS staging/backup directories. No SQLite transaction can atomically commit writes across two separate databases and NTFS file renames as one indivisible operation.
 >
-> Instead, LedgerDesk guarantees workspace consistency and zero silent data corruption through an **explicit, journaled, crash-recoverable state machine** persisted in `registry.db` (`workspace_operations_log`) combined with **same-volume staging**, **connection-pool clearing**, **WAL/SHM bundle hygiene**, and **mandatory startup recovery**.
+> Consistency and zero silent corruption are guaranteed instead by:
+> 1. Strict canonical identity & derived-path enforcement (`DB-01`),
+> 2. An immutable-identity, transition-guarded operation journal (`workspace_operations_log`, `DB-03`),
+> 3. Same-volume NTFS staging and `.pre-restore` preservation,
+> 4. Mandatory connection-pool clearing (`SqliteConnection.ClearPool`) and WAL/SHM bundle hygiene, and
+> 5. Mandatory startup crash recovery that runs before any company is opened.
 
 ---
 
-## 2. Workspace Directory Layout & Path Safety (`BKP-RULE-02`)
+## 2. Canonical Company Identity & Path Containment (`DB-01`, `BKP-PATH-01`)
 
-```text
-%LOCALAPPDATA%\LedgerDesk\
-├── registry.db                  (+ -wal, -shm)
-├── .lock                        (OS exclusive workspace mutex / lockfile)
-├── .staging\
-│   └── <operation_uuid>\        (Same NTFS volume — guarantees single-volume rename)
-├── .pre-restore\
-│   └── <operation_uuid>\        (Complete live company.db + -wal + -shm snapshot prior to swap)
-├── Companies\
-│   └── <company_id>\
-│       └── company.db           (+ -wal, -shm)
-├── Backups\
-└── Logs\
-```
+### 2.1 Single Canonical Company ID Format
+- **Format:** Lowercase RFC 4122 UUID v4 (exact length `36` characters):
+  `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`
+- Generated exclusively by the application (`Guid.NewGuid().ToString("D").ToLowerInvariant()`).
+- Applied identically to:
+  - `companies.company_id`
+  - `workspace_operations_log.target_company_id`
+  - `workspace_operations_log.operation_uuid`
 
-### Mandatory Path Validation Rules (`BKP-PATH-01`)
-1. `registry.db` stores strictly relative paths matching `Companies/<company_id>/company.db` (enforced by SQLite `CHECK` blocking `..`, `/`, `\`, `:`, `//`, and multi-level subdirectories).
-2. `LedgerDesk.Persistence` MUST resolve every path via `Path.GetFullPath(Path.Combine(workspaceRoot, relativePath))`, confirm it starts strictly with `Path.GetFullPath(Path.Combine(workspaceRoot, "Companies")) + Path.DirectorySeparatorChar`, reject UNC paths (`\\server\...`), and reject any directory/file carrying `FileAttributes.ReparsePoint` (NTFS junctions or symlinks).
+### 2.2 Derived Paths — Never Trust User-Supplied Database Paths
+User input or backup manifest strings MUST NEVER directly specify filesystem paths. All workspace paths are **derived deterministically** from validated canonical UUIDs:
+
+| Artifact | Canonical Derived Relative Path | Derived Absolute Path Under `<WorkspaceRoot>` |
+|---|---|---|
+| Company DB | `Companies/<company_id>/company.db` | `<WorkspaceRoot>\Companies\<company_id>\company.db` |
+| Staging Dir | `.staging/<operation_uuid>` | `<WorkspaceRoot>\.staging\<operation_uuid>\` |
+| Pre-Restore Dir | `.pre-restore/<operation_uuid>` | `<WorkspaceRoot>\.pre-restore\<operation_uuid>\` |
+| Default Backup Dir | `Backups/` | `<WorkspaceRoot>\Backups\<company_id>_<utc_ts>.abak` |
+
+### 2.3 Separation of SQL Constraints vs. Application Filesystem Checks
+
+> [!WARNING]
+> **SQLite Constraints Alone Do NOT Provide Complete Filesystem Security.**
+> SQLite has zero visibility into OS mount points, NTFS junctions, symlinks, UNC paths, or external directory tampering. Both layers below are mandatory.
+
+| Security Layer | Exact Responsibilities | Attacks / Defects Blocked |
+|---|---|---|
+| **Layer 1 — SQLite Constraints (`registry-schema.sql`)** | 1. Per-character 36-char UUID v4 `GLOB` (zero `*` wildcards) on `company_id`, `target_company_id`, `operation_uuid`.<br>2. Exact derived-path `CHECK`: `database_path = ('Companies/' \|\| company_id \|\| '/company.db')`, `staging_rel_path = ('.staging/' \|\| operation_uuid)`, `pre_restore_rel_path = ('.pre-restore/' \|\| operation_uuid)`.<br>3. `trg_companies_immutable_identity_update` preventing post-creation `company_id`/`database_path` mutation. | `..` traversal, leading/interior `/` or `\`, drive letters (`C:`), UNC `\\`, wildcards (`*`, `?`, `[`), whitespace/control chars, uppercase drift, mismatched `company_id` vs. `database_path`. |
+| **Layer 2 — Application Filesystem Validation (`LedgerDesk.Persistence.WorkspacePathGuard`)** | 1. Validate UUID v4 regex before constructing any path.<br>2. Resolve `<WorkspaceRoot>` via `Path.GetFullPath` and verify it is not a UNC/device path (`\\?\`, `\\.\`, `\\server\`).<br>3. Resolve every target, staging, `.pre-restore`, backup, and temporary file path via `Path.GetFullPath(Path.Combine(root, derivedRelPath))`.<br>4. Assert canonical full path begins strictly with `canonicalRoot + Path.DirectorySeparatorChar` (`StringComparison.OrdinalIgnoreCase` on Windows) and shares the **same NTFS volume root** (`Path.GetPathRoot`) for `.staging`, `.pre-restore`, and `Companies`.<br>5. Walk **every directory segment** from `<WorkspaceRoot>` down to the target file and reject any entry carrying `FileAttributes.ReparsePoint` (blocks NTFS junctions & symlinks).<br>6. When reading `.abak` ZIP entries, reject any entry name containing `..`, `/`, `\`, `:`, or not strictly in `{manifest.json, company.db, registry_entry.json}` (blocks Zip-Slip).<br>7. When the user selects an external backup `.abak` file to export/import, validate it is a normal local file (not a device path or reparse point) and never use its filename as a company ID or DB path. | NTFS junction/symlink escapes, cross-volume non-atomic renames, Zip-Slip archive traversal, UNC/device path injection, tampered `registry.db` bypasses. |
 
 ---
 
 ## 3. Consistent Workspace Backup Protocol (`BKP-RULE-03`)
 
-Because `registry.db` and `company.db` are separate files, backup consistency requires explicit coordination:
-
-1. **Acquire Exclusive Workspace/Company Lock:** Block concurrent writes to both the target company and its `registry.db` metadata row (in-process lock + OS single-instance named mutex).
-2. **Record Backup Operation:** Insert a `workspace_operations_log` row (`operation_type = 'Backup'`, `state = 'Staged'`, `operation_uuid`).
-3. **Snapshot `company.db` via SQLite Online Backup API:** Use `SqliteConnection.BackupDatabase` into `.staging/<op_uuid>/company.db` (which produces a self-contained, checkpointed, single-file SQLite snapshot with no dangling `-wal` dependency).
-4. **Verify Snapshot Integrity:** Open the staged snapshot read-only (`Pooling=False`) and execute `PRAGMA integrity_check;` (must return `ok`) and `PRAGMA foreign_key_check;` (must return `0` rows).
-5. **Snapshot Matching Registry Metadata:** Read the matching `companies` row from `registry.db` (while still holding the exclusive company lock) and serialize `registry_entry.json`.
-6. **Compute Checksums & Build `.abak` Archive:** Compute SHA-256 of `company.db` and `registry_entry.json`, write `manifest.json` (`formatVersion`, `appVersion`, `companySchemaVersion`, `registrySchemaVersion`, `companyId`, `createdAtUtc`, `companyDbSha256`, `registryEntrySha256`), package into `.staging/<op_uuid>/backup.abak.tmp`, flush to disk (`Flush(flushToDisk: true)`), move to final destination, delete staging dir, and mark `workspace_operations_log.state = 'Completed'`.
+1. **Acquire Exclusive Lock:** Acquire in-process exclusive company/workspace lock + OS single-instance named mutex so neither `company.db` nor its `companies` row in `registry.db` can mutate during backup.
+2. **Create Journal Entry (`Staged`):** Generate `operation_uuid` (UUID v4) and insert `workspace_operations_log(operation_uuid, company_id = id, target_company_id = id, operation_type = 'Backup', state = 'Staged', staging_rel_path = '.staging/' || uuid)`.
+3. **Online Backup Snapshot:** Run `SqliteConnection.BackupDatabase` from live `company.db` to `.staging/<op_uuid>/company.db` (produces a self-contained single-file snapshot independent of live `-wal`).
+4. **Verify Snapshot Integrity:** Open staged `company.db` read-only (`Pooling=False`) and assert `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = 0` rows.
+5. **Snapshot Matching Registry Entry:** While still holding the exclusive lock, read the `companies` row and serialize `registry_entry.json` (including `company_id`, `company_name`, `database_path`, `created_at`).
+6. **Package, Hash & Finalize:**
+   - Compute 64-char lowercase SHA-256 of `company.db` and `registry_entry.json`.
+   - Write `manifest.json` (`formatVersion`, `appVersion`, `companySchemaVersion`, `registrySchemaVersion`, `companyId`, `createdAtUtc`, `companyDbSha256`, `registryEntrySha256`).
+   - Build `.staging/<op_uuid>/backup.abak.tmp`, flush to disk (`Flush(flushToDisk: true)`), compute `archive_sha256`, move to destination `.abak`, delete `.staging/<op_uuid>/`, and update `workspace_operations_log` to `state = 'Completed'` with `archive_sha256`.
+   - On any failure before completion: log error via Serilog, remove `.staging/<op_uuid>/`, and transition journal `Staged -> Failed` (error details in `details_json`).
 
 ---
 
-## 4. Crash-Recoverable Restore State Machine (`BKP-RULE-04`)
+## 4. Crash-Recoverable Restore State Machine & Journal Protection (`DB-03`, `BKP-RULE-04`)
 
-### 4.1 Forward State Transitions
+### 4.1 Immutable vs. Mutable Journal Fields (`workspace_operations_log`)
+- **Immutable Forever (frozen by `trg_workspace_ops_transition_guard`):** `operation_id`, `operation_uuid`, `operation_type`, `target_company_id`, `staging_rel_path`, `pre_restore_rel_path`, `started_at`, and `archive_sha256` (once non-NULL; mandatory at `Staged` for `Restore`).
+- **Controlled-Bind Field:** `company_id` starts `NULL` when restoring a deleted/new company and may only transition `NULL -> target_company_id` at `Restore -> RegistryCommitted`.
+- **Mutable Operational Fields:** `state` (strictly governed by the transition graph below), `details_json` (append/update recovery telemetry & failure reasons), and `updated_at`.
+- **Concurrency & Idempotency:** `operation_uuid` is `UNIQUE` (re-submitting the same `operation_uuid` is idempotently rejected/detected), and partial unique index `uq_workspace_ops_single_active_per_company` permits **at most one active (non-terminal) operation per `target_company_id`**.
+
+### 4.2 Forward State Machine & Permitted Transition Graph
 
 ```text
 Idle
@@ -67,38 +91,47 @@ Idle
                                 └─► CleanedUp (state = 'Completed')
 ```
 
-| State | Exact Operations Performed | Durable Invariant Guaranteed |
+| Current State | Permitted Next States (Enforced by DB Trigger) | Exact Step Responsibilities |
 |---|---|---|
-| **`Staged`** | 1. Validate `.abak` ZIP structure & `manifest.json` (reject zip-slip paths).<br>2. Extract payload to same-volume `.staging/<op_uuid>/`.<br>3. Verify SHA-256 of `company.db` and `registry_entry.json`.<br>4. Open staged `company.db` read-only (`Pooling=False`) and pass `PRAGMA integrity_check` (`ok`) + `PRAGMA foreign_key_check` (`0` rows).<br>5. Verify `companySchemaVersion <= currentAppSchemaVersion` (reject unknown future schemas).<br>6. Validate target `company_id` & relative path (`BKP-PATH-01`).<br>7. Insert `workspace_operations_log` row with `state = 'Staged'`, `company_id = NULL` *(avoids FK failure on new/deleted companies)*, `target_company_id`, `staging_rel_path`, `pre_restore_rel_path`, `archive_sha256`. | Untrusted, corrupt, tampered, or incompatible archives are rejected **before** touching any live file. |
-| **`Quiesced`** | 1. Acquire exclusive workspace/company lock.<br>2. Close all active sessions/connections to the target company.<br>3. Call `SqliteConnection.ClearPool(conn)` (or `ClearAllPools()` during restore maintenance) and verify zero OS file locks remain on `company.db`, `company.db-wal`, and `company.db-shm`.<br>4. If live `company.db` exists and is openable, run `PRAGMA wal_checkpoint(TRUNCATE)` using a non-pooled connection and close it.<br>5. Update `workspace_operations_log.state = 'Quiesced'`. | Live DB handles and WAL frames are cleanly released before any file move. If a handle stays locked (e.g., AV/external lock), abort cleanly with zero partial move. |
-| **`LiveBackedUp`** | 1. If target company directory exists, move live `company.db` **AND** any existing `company.db-wal` / `company.db-shm` into `.pre-restore/<op_uuid>/` (same volume).<br>2. Verify **zero** `company.db`, `-wal`, or `-shm` files remain in the target directory.<br>3. Update `workspace_operations_log.state = 'LiveBackedUp'`. | Complete pre-restore state is preserved on disk; stale `-wal`/`-shm` cannot corrupt the incoming DB. |
-| **`TargetReplaced`** | 1. Move verified `.staging/<op_uuid>/company.db` into `Companies/<target_company_id>/company.db` (same-volume NTFS move).<br>2. Confirm zero stale `-wal`/`-shm` exist alongside the newly placed `company.db`.<br>3. Flush file/directory metadata and update `workspace_operations_log.state = 'TargetReplaced'`. | New `company.db` is in place; `registry.db` still points to the old state until the next step. |
-| **`RegistryCommitted`** | Inside **one SQLite `BEGIN IMMEDIATE` transaction** on `registry.db`:<br>1. `INSERT ... ON CONFLICT(company_id) DO UPDATE` the restored `companies` row.<br>2. Update `workspace_operations_log` setting `company_id = target_company_id`, `state = 'RegistryCommitted'`.<br>3. `COMMIT`. | **Commit Point:** Once `RegistryCommitted` commits in `registry.db`, the restore is authoritative; any later crash rolls **forward** (cleanup only), never backward. |
-| **`CleanedUp` (`Completed`)** | 1. Open restored `company.db`, verify `PRAGMA integrity_check = ok`, run pending forward migrations if older supported schema.<br>2. Delete `.pre-restore/<op_uuid>/` and `.staging/<op_uuid>/`.<br>3. Update `workspace_operations_log.state = 'Completed'`. | Workspace clean and ready for user operation. |
+| *(Insert)* | **`Staged`** only | Validate `.abak` ZIP entries (allowlist only), `manifest.json`, SHA-256 of archive + `company.db` + `registry_entry.json`, `manifest.companyId == registry_entry.company_id` (UUID v4) == expected restore target, `PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check = 0`, `companySchemaVersion <= currentAppSchemaVersion`. Extract to same-volume `.staging/<op_uuid>/`. Insert `Staged` row. |
+| **`Staged`** | `Quiesced`, `Failed`, `RolledBack` | Acquire exclusive workspace lock; close all open company sessions; call `SqliteConnection.ClearPool` (or `ClearAllPools()`); verify zero open OS handles on live `company.db`, `-wal`, `-shm`; checkpoint live DB (`PRAGMA wal_checkpoint(TRUNCATE)`) if it exists and opens cleanly; update `state = 'Quiesced'`. |
+| **`Quiesced`** | `LiveBackedUp`, `Failed`, `RolledBack` | If live company dir exists, move live `company.db`, `company.db-wal`, and `company.db-shm` into same-volume `.pre-restore/<op_uuid>/`; verify **zero** DB/WAL/SHM files remain in target dir; record `hadLiveDatabase: true/false` in `details_json`; update `state = 'LiveBackedUp'`. |
+| **`LiveBackedUp`** | `TargetReplaced`, `RollbackInProgress` | Ensure target dir exists (verified non-reparse-point); move `.staging/<op_uuid>/company.db` into `Companies/<target_company_id>/company.db`; verify zero stale `-wal`/`-shm` exist alongside it; flush directory/file; update `state = 'TargetReplaced'`. |
+| **`TargetReplaced`** | `RegistryCommitted`, `RollbackInProgress` | Execute **single SQLite `BEGIN IMMEDIATE` transaction** in `registry.db`: (1) `INSERT ... ON CONFLICT(company_id) DO UPDATE` the `companies` row matching `target_company_id` and derived `database_path`; (2) update `workspace_operations_log SET company_id = target_company_id, state = 'RegistryCommitted'`. **Commit Point.** |
+| **`RegistryCommitted`** | `RegistryCommitted` *(cleanup retry)*, `Completed`, `ManualRecoveryRequired` | Open restored `company.db`, confirm `PRAGMA integrity_check = ok` and `PRAGMA foreign_key_check = 0`, run pending forward migrations if older supported schema, **only then** delete `.pre-restore/<op_uuid>/` and `.staging/<op_uuid>/`, and update `state = 'Completed'`. **Backward rollback is strictly prohibited once `RegistryCommitted` commits.** |
+| **`RollbackInProgress`** | `RollbackInProgress` *(retry)*, `RolledBack`, `ManualRecoveryRequired` | Move any partial target files to quarantine, restore `.pre-restore/<op_uuid>/*` back to target path (if `hadLiveDatabase = true`), verify restored live DB passes `integrity_check = ok`, delete `.staging/<op_uuid>/`, and mark `RolledBack`. |
+| **Terminal (`Completed`, `RolledBack`, `Failed`, `ManualRecoveryRequired`)** | *None* (permanently frozen by trigger) | Logged via Serilog; `workspace_operations_log` rows are never deleted. |
 
-### 4.2 Mandatory Startup Crash Recovery (`BKP-RULE-05`)
+### 4.3 Startup Crash Recovery & Registry/Company Disagreement Policy (`DB-03 #8–#10`)
 
-On **every application startup**, BEFORE opening any company UI or allowing user writes, `WorkspaceRecoveryService` queries `workspace_operations_log` for any row where `state NOT IN ('Completed', 'RolledBack', 'Failed')`:
+On **every application startup**, BEFORE opening any company UI or enabling user writes, `WorkspaceRecoveryService` inspects `workspace_operations_log` for any non-terminal row:
 
-| Recovered State at Startup | Deterministic Recovery Action | Final State |
-|---|---|---|
-| **`Staged`** or **`Quiesced`** | Live files were never moved. Delete `.staging/<op_uuid>/` if present. | `RolledBack` |
-| **`LiveBackedUp`** or **`TargetReplaced`** or **`RollbackInProgress`** | Restore did **not** reach `RegistryCommitted`. Set `state = 'RollbackInProgress'`. Move any partial target files out of `Companies/<target_company_id>/`, verify `.pre-restore/<op_uuid>/` integrity, move `.pre-restore/<op_uuid>/*` back into `Companies/<target_company_id>/` (if live DB existed prior to restore), delete `.staging/<op_uuid>/`. If `.pre-restore` is missing or unreadable, halt company open and surface explicit recovery instructions (`ManualRecoveryRequired`). | `RolledBack` *(or `ManualRecoveryRequired`)* |
-| **`RegistryCommitted`** | Restore **already succeeded** before crash. Verify `Companies/<target_company_id>/company.db` passes `PRAGMA integrity_check = ok`, delete leftover `.pre-restore/<op_uuid>/` and `.staging/<op_uuid>/`. | `Completed` |
+1. **Incomplete Before Commit (`Staged`, `Quiesced`):** Live files were never moved. Delete `.staging/<op_uuid>/` (if present) and transition to `RolledBack`.
+2. **Interrupted During File Swap (`LiveBackedUp`, `TargetReplaced`, `RollbackInProgress`):**
+   - Transition to (or remain in) `RollbackInProgress` and increment `recoveryAttempts` in `details_json`.
+   - **Never delete `.pre-restore/<op_uuid>/` until the live target is restored and passes `PRAGMA integrity_check = ok`!**
+   - If `hadLiveDatabase = true` and `.pre-restore/<op_uuid>/company.db` is missing or fails `integrity_check`, **STOP**, preserve all files intact, transition to `ManualRecoveryRequired`, log full diagnostic paths, and block opening that company until an administrator intervenes.
+3. **Committed Restore Whose Cleanup Was Interrupted (`RegistryCommitted`):**
+   - Distinguished unambiguously from incomplete restores by `state = 'RegistryCommitted'` in `registry.db`!
+   - Re-verify that `Companies/<target_company_id>/company.db` exists and passes `PRAGMA integrity_check = ok` + `PRAGMA foreign_key_check = 0`.
+   - **Registry vs. Company Disagreement Check:** If `state = 'RegistryCommitted'` yet target `company.db` is missing, corrupt, or fails integrity check (e.g., external disk tampering after commit), **DO NOT delete `.pre-restore/<op_uuid>/`** — transition to `ManualRecoveryRequired` so the only recoverable copy is never destroyed!
+   - If target DB passes all checks, retry deleting `.pre-restore/<op_uuid>/` and `.staging/<op_uuid>/`. If cleanup fails transiently (e.g., AV lock), remain in `RegistryCommitted` (retrying on next startup) rather than falsely marking `Failed` or deleting the live DB. Once cleanup succeeds, transition to `Completed`.
 
 ---
 
-## 5. Mandatory Fault-Injection Verification Matrix (`BKP-FI-01`–`07`, Milestone 3)
+## 5. Complete Fault-Injection Verification Matrix (`BKP-FI-01`–`12`, Milestone 3)
 
-Every case below MUST be implemented in `LedgerDesk.Integration.Tests` against real file-backed SQLite databases with simulated crash/interruption hooks before `G3` can move to `READY`:
-
-| Test ID | Simulated Failure / Edge Case | Required Observed Outcome |
+| Test ID | Simulated Failure / Adversarial Condition | Expected Verified Outcome |
 |---|---|---|
-| **`BKP-FI-01`** | Process terminates immediately after `Staged` (before `Quiesced`) | Startup recovery removes `.staging/<op_uuid>/`, marks `RolledBack`; live DB & registry untouched. |
-| **`BKP-FI-02`** | Process terminates immediately after `LiveBackedUp` (target dir empty) | Startup recovery restores `.pre-restore/<op_uuid>/` back to target path, marks `RolledBack`; original data passes `integrity_check` & `foreign_key_check`. |
-| **`BKP-FI-03`** | Process terminates immediately after `TargetReplaced` (before `RegistryCommitted`) | Startup recovery rolls back target to `.pre-restore/<op_uuid>/`, marks `RolledBack`; registry and company DB match pre-restore state cleanly. |
-| **`BKP-FI-04`** | Process terminates immediately after `RegistryCommitted` (before `CleanedUp`) | Startup recovery rolls forward, verifies restored DB integrity, removes `.pre-restore` & `.staging`, marks `Completed`; restored company opens cleanly. |
-| **`BKP-FI-05`** | External handle locks live `company.db-wal` during `Quiesced` | Restore aborts cleanly before moving `company.db` (zero partial swap, zero stale-WAL replay corruption). |
-| **`BKP-FI-06`** | Restore archive for a `company_id` that does **not** exist in `registry.db` (deleted or fresh machine) | `Staged` succeeds with `company_id = NULL` (`target_company_id` populated), `RegistryCommitted` inserts `companies` row cleanly with zero FK error. |
-| **`BKP-FI-07`** | Corrupt/tampered `.abak` archive, zip-slip entry (`../evil`), or future `companySchemaVersion > appVersion` | Rejected in `Staged` before quiescing or modifying any live file. |
-
+| **`BKP-FI-01`** | Crash after `Staged` (before `Quiesced`) | Startup deletes `.staging/<op_uuid>/`, marks `RolledBack`; live DB & registry untouched. |
+| **`BKP-FI-02`** | Crash after `LiveBackedUp` (target dir empty) | Startup enters `RollbackInProgress`, restores `.pre-restore` to target, verifies integrity, marks `RolledBack`. |
+| **`BKP-FI-03`** | Crash after `TargetReplaced` (before `RegistryCommitted`) | Startup rolls back target from `.pre-restore`, marks `RolledBack`; registry and company DB agree on pre-restore state. |
+| **`BKP-FI-04`** | Crash after `RegistryCommitted` (before `CleanedUp`) | Startup recognizes committed restore, verifies target integrity, cleans `.pre-restore`/`.staging`, marks `Completed`. |
+| **`BKP-FI-05`** | External lock on live `company.db-wal` during `Quiesced` | Restore aborts cleanly (`Quiesced -> Failed`) before moving `company.db`; zero partial swap or WAL corruption. |
+| **`BKP-FI-06`** | Restore archive for a `company_id` absent from `registry.db` (deleted/new company) | `Staged` inserts with `company_id = NULL`; `RegistryCommitted` upserts `companies` and binds `company_id = target_company_id` cleanly. |
+| **`BKP-FI-07`** | Corrupt `.abak` SHA-256, Zip-Slip entry (`../evil`), or `companySchemaVersion > appVersion` | Rejected in `Staged` before quiescing or touching live files. |
+| **`BKP-FI-08`** | Crash *during* `RollbackInProgress`, followed by second startup restart | Recovery is idempotent: second startup resumes `RollbackInProgress`, restores `.pre-restore` cleanly, marks `RolledBack`. |
+| **`BKP-FI-09`** | Locked file inside `.pre-restore/<op_uuid>/` causes cleanup deletion failure after `RegistryCommitted` | State remains `RegistryCommitted` (logged warning, live restored DB intact); subsequent restart completes cleanup → `Completed`. |
+| **`BKP-FI-10`** | Archive `manifest.companyId` disagrees with `registry_entry.json` or target `company.db` is corrupt at `RegistryCommitted` | Rejected at `Staged` (manifest mismatch) or escalates to `ManualRecoveryRequired` preserving `.pre-restore` (never deletes only recoverable copy). |
+| **`BKP-FI-11`** | Second concurrent Backup/Restore launched for same `target_company_id` while first is non-terminal | Rejected immediately by `uq_workspace_ops_single_active_per_company` (and exclusive lock). |
+| **`BKP-FI-12`** | Attempted skipped transition (`Staged -> Completed`, `TargetReplaced -> Completed`), backward transition (`RegistryCommitted -> RolledBack`), or mutating `operation_uuid`/`target_company_id`/`staging_rel_path` | Rejected immediately by `trg_workspace_ops_transition_guard` (`WOP_INVALID_TRANSITION` / `WOP_IDENTITY_IMMUTABLE`). |

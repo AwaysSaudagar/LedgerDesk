@@ -1,32 +1,35 @@
 -- ============================================================================
--- LedgerDesk — Phase 7.5.1 Company Database Schema (company.db)
--- Document ID : DB-CMP-7.5.1
--- Core Tables : 26 + Approved v1 Operational Extensions: 3
---               (bank_transfers, stock_adjustments, stock_adjustment_lines)
--- Total Tables: 29  (NO payment_events, NO cheque_status, NO cheque modes/actions per ADR-001 PO-1)
+-- LedgerDesk — Phase 7.5.2 Company Database Schema (company.db)
+-- Document ID : DB-CMP-7.5.2
+-- Total Tables: 30 (27 core incl. structured withholding_tax_rules +
+--               withholding_events + 3 approved v1 extensions: bank_transfers,
+--               stock_adjustments, stock_adjustment_lines)
+-- PO-1 Clean  : ZERO payment_events, ZERO cheque_status, ZERO cheque modes/actions
 --
--- Verification Status: DESIGNED (Phase 7.5.1) — NOT YET EXECUTED AGAINST SQLITE
---   SQL execution is prohibited during the Phase 7.5.1 documentation pass.
---   Every table, CHECK, index, and trigger MUST be verified against isolated
---   SQLite databases in Milestone 3 (LedgerDesk.Integration.Tests) before
---   describing this schema as production-ready.
+-- Phase 7.5.2 Corrections Applied:
+--   - DB-02 : Hardened stock_lots & stock_lot_allocations with insert source
+--             validation, immutable lot identity (item, source_movement,
+--             original_qty, unit_cost, received_at, created_at), exact algebraic
+--             reconciliation of remaining_quantity_scaled against append-only
+--             stock_lot_allocations, over-consumption & over-restoration guards
+--             (handling repeated and reversed sales returns), purchase-return
+--             remaining-lot guard, and ReversalConsume kind for inbound reversals.
+--   - TAX-01: Added first-class withholding_events ledger with explicit separate
+--             dates (document_date, posting_date, statutory_credit_or_debit_date,
+--             payment_or_receipt_date, withholding_recognition_date, deposit_due_date),
+--             already_withheld_base tracking (prevents duplicate withholding),
+--             rule snapshots, and immutability/FY triggers.
+--   - TAX-02: Replaced loosely structured withholding_tax_rates with structured
+--             withholding_tax_rules (regime, section, table_item_ref, payer/payee
+--             eligibility, PAN condition, trigger_event_type, threshold type &
+--             period, calculation_base, surcharge/cess flags, rounding_method,
+--             source_url, review_status) + immutability triggers when referenced.
+--             Added structured entity_type & pan_status on parties/company_profile.
 --
--- Numeric Conventions (NUM-SPEC-7.5.1):
+-- Numeric Conventions (NUM-SPEC-7.5.2):
 --   MONEY_SCALE    = 10,000  (*_money_scaled INTEGER; Rs 1.0000 = 10,000)
 --   QUANTITY_SCALE = 10,000  (*_quantity_scaled INTEGER; 1.0000 = 10,000)
 --   RATE_SCALE     = 10,000  (*_percentage_scaled INTEGER; 18.00% = 180,000)
---
--- Hardened Phase 7.5.1 Controls:
---   1. PO-1 clean: payment_events omitted; cheque_status, 'Cheque' payment_mode,
---      and 'ChequeClear'/'ChequeBounce' posting_action removed.
---   2. Net AR/AP separation: vouchers.net_party_amount_money_scaled separated from
---      statutory grand_total_money_scaled for accurate TDS & RCM settlement.
---   3. Calendar-date CHECKs: GLOB + date(col) = col on all YYYY-MM-DD business dates.
---   4. Full immutability & FY-lock triggers on ALL transactional headers & children:
---      vouchers, voucher_lines, voucher_charges, voucher_tax_breakups, payments,
---      payment_allocations, bank_transfers, stock_adjustments, stock_adjustment_lines,
---      stock_movements, stock_lot_allocations, journal_entries, journal_lines,
---      audit_logs, schema_migrations.
 -- ============================================================================
 
 PRAGMA foreign_keys = ON;
@@ -42,7 +45,10 @@ PRAGMA temp_store = MEMORY;
 CREATE TABLE schema_migrations (
     version         INTEGER PRIMARY KEY,
     name            TEXT    NOT NULL CHECK (length(trim(name)) >= 1),
-    sha256_checksum TEXT    NOT NULL CHECK (length(trim(sha256_checksum)) = 64),
+    sha256_checksum TEXT    NOT NULL CHECK (
+                        length(sha256_checksum) = 64
+                        AND sha256_checksum NOT GLOB '*[^0-9a-f]*'
+                    ),
     app_version     TEXT    NOT NULL CHECK (length(trim(app_version)) >= 1),
     applied_at      TEXT    NOT NULL CHECK (length(trim(applied_at)) >= 19)
 );
@@ -65,6 +71,10 @@ CREATE TABLE company_profile (
     profile_id              INTEGER PRIMARY KEY CHECK (profile_id = 1),
     company_name            TEXT    NOT NULL CHECK (length(trim(company_name)) >= 1),
     trade_name              TEXT    NULL,
+    entity_type             TEXT    NOT NULL DEFAULT 'Company'
+                            CHECK (entity_type IN ('Individual', 'HUF', 'Company', 'Firm', 'LLP', 'AOP_BOI', 'Government', 'Other')),
+    prior_fy_turnover_band  TEXT    NOT NULL DEFAULT 'Unknown'
+                            CHECK (prior_fy_turnover_band IN ('Unknown', 'BelowAuditThreshold', 'AuditApplicableBelow10Cr', 'Above10Cr')),
     address_line1           TEXT    NOT NULL DEFAULT '',
     address_line2           TEXT    NOT NULL DEFAULT '',
     city                    TEXT    NOT NULL DEFAULT '',
@@ -78,6 +88,7 @@ CREATE TABLE company_profile (
                             CHECK (aato_tier IN ('UpTo5Cr', 'Above5Cr')),
     gstin                   TEXT    NULL,
     pan                     TEXT    NULL,
+    tan                     TEXT    NULL,
     default_currency_code   TEXT    NOT NULL DEFAULT 'INR',
     currency_display_scale  INTEGER NOT NULL DEFAULT 2 CHECK (currency_display_scale BETWEEN 0 AND 4),
     fy_start_month          INTEGER NOT NULL DEFAULT 4 CHECK (fy_start_month BETWEEN 1 AND 12),
@@ -97,8 +108,8 @@ CREATE TABLE company_settings (
 CREATE TABLE financial_years (
     financial_year_id   INTEGER PRIMARY KEY AUTOINCREMENT,
     label               TEXT    NOT NULL UNIQUE,
-    start_date          TEXT    NOT NULL CHECK (start_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(start_date) = start_date),
-    end_date            TEXT    NOT NULL CHECK (end_date   GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(end_date) = end_date),
+    start_date          TEXT    NOT NULL CHECK (start_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(start_date) IS start_date),
+    end_date            TEXT    NOT NULL CHECK (end_date   GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(end_date) IS end_date),
     status              TEXT    NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'Locked')),
     lock_date           TEXT    NULL,
     is_default          INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
@@ -183,7 +194,7 @@ BEGIN
 END;
 
 -- ----------------------------------------------------------------------------
--- B. MASTER DATA (7 Tables + expense_categories in Section C)
+-- B. MASTER DATA (7 Tables)
 -- ----------------------------------------------------------------------------
 
 CREATE TABLE parties (
@@ -191,10 +202,16 @@ CREATE TABLE parties (
     party_code                   TEXT    NULL UNIQUE,
     party_name                   TEXT    NOT NULL CHECK (length(trim(party_name)) >= 1),
     party_role                   TEXT    NOT NULL CHECK (party_role IN ('Customer', 'Supplier', 'Both')),
+    entity_type                  TEXT    NOT NULL DEFAULT 'Other'
+                                 CHECK (entity_type IN ('Individual', 'HUF', 'Company', 'Firm', 'LLP', 'AOP_BOI', 'Government', 'Other')),
+    residency_status             TEXT    NOT NULL DEFAULT 'Resident'
+                                 CHECK (residency_status IN ('Resident', 'NonResident')),
     gst_registration_type        TEXT    NOT NULL DEFAULT 'Unregistered'
                                  CHECK (gst_registration_type IN ('Regular', 'Composition', 'Unregistered', 'UIN')),
     gstin                        TEXT    NULL,
     pan                          TEXT    NULL,
+    pan_status                   TEXT    NOT NULL DEFAULT 'Missing'
+                                 CHECK (pan_status IN ('Valid', 'Missing', 'Inoperative', 'Unverified')),
     state_name                   TEXT    NOT NULL DEFAULT '',
     state_code                   TEXT    NOT NULL DEFAULT '',
     phone                        TEXT    NULL,
@@ -207,11 +224,12 @@ CREATE TABLE parties (
     opening_balance_date         TEXT    NULL CHECK (
                                      opening_balance_date IS NULL
                                      OR (opening_balance_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
-                                         AND date(opening_balance_date) = opening_balance_date)
+                                         AND date(opening_balance_date) IS opening_balance_date)
                                  ),
     is_active                    INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     created_at                   TEXT    NOT NULL,
-    updated_at                   TEXT    NOT NULL
+    updated_at                   TEXT    NOT NULL,
+    CHECK (pan_status <> 'Valid' OR (pan IS NOT NULL AND length(trim(pan)) = 10))
 );
 
 CREATE TABLE units (
@@ -240,11 +258,11 @@ CREATE TABLE tax_rates (
     igst_percentage_scaled  INTEGER NOT NULL DEFAULT 0 CHECK (igst_percentage_scaled >= 0),
     cess_percentage_scaled  INTEGER NOT NULL DEFAULT 0 CHECK (cess_percentage_scaled >= 0),
     hsn_sac_code            TEXT    NULL,
-    effective_from          TEXT    NOT NULL CHECK (effective_from GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(effective_from) = effective_from),
+    effective_from          TEXT    NOT NULL CHECK (effective_from GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(effective_from) IS effective_from),
     effective_to            TEXT    NULL CHECK (
                                 effective_to IS NULL
                                 OR (effective_to GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
-                                    AND date(effective_to) = effective_to)
+                                    AND date(effective_to) IS effective_to)
                             ),
     is_active               INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     source_reference        TEXT    NOT NULL DEFAULT 'CBIC',
@@ -262,30 +280,63 @@ CREATE TABLE tax_rates (
     UNIQUE (tax_name, tax_type, tax_percentage_scaled, effective_from)
 );
 
-CREATE TABLE withholding_tax_rates (
-    withholding_rate_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-    applicable_act                      TEXT    NOT NULL,
+-- Structured Withholding Rule Model (TAX-02): replaces loosely structured JSON-only eligibility
+CREATE TABLE withholding_tax_rules (
+    withholding_rule_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    rule_code                           TEXT    NOT NULL CHECK (length(trim(rule_code)) >= 3),
+    statutory_regime                    TEXT    NOT NULL CHECK (statutory_regime IN ('IT_ACT_1961', 'IT_ACT_2025')),
     tax_kind                            TEXT    NOT NULL CHECK (tax_kind IN ('TDS', 'TCS')),
-    section_code                        TEXT    NOT NULL,
-    statutory_reference                 TEXT    NOT NULL,
-    nature_classification               TEXT    NOT NULL,
-    effective_from                      TEXT    NOT NULL CHECK (effective_from GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(effective_from) = effective_from),
+    section_code                        TEXT    NOT NULL CHECK (length(trim(section_code)) >= 2),
+    table_item_ref                      TEXT    NULL,
+    nature_classification               TEXT    NOT NULL CHECK (length(trim(nature_classification)) >= 2),
+    effective_from                      TEXT    NOT NULL CHECK (effective_from GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(effective_from) IS effective_from),
     effective_to                        TEXT    NULL CHECK (
                                             effective_to IS NULL
                                             OR (effective_to GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
-                                                AND date(effective_to) = effective_to)
+                                                AND date(effective_to) IS effective_to)
                                         ),
+    payer_eligibility                   TEXT    NOT NULL CHECK (payer_eligibility IN (
+                                            'Any', 'SpecifiedAuditTurnover', 'TurnoverAbove10Cr', 'CompanyOrFirm', 'IndividualOrHuf', 'SellerTurnoverAbove10Cr'
+                                        )),
+    payee_eligibility                   TEXT    NOT NULL CHECK (payee_eligibility IN (
+                                            'ResidentAny', 'ResidentIndividualOrHuf', 'ResidentOtherThanIndHuf', 'NonResident', 'Any'
+                                        )),
+    pan_condition                       TEXT    NOT NULL CHECK (pan_condition IN ('ValidPanFurnished', 'PanMissingOrInoperative')),
+    trigger_event_type                  TEXT    NOT NULL CHECK (trigger_event_type IN (
+                                            'CreditOrPaymentEarlier', 'PaymentOnly', 'DebitOrReceiptEarlier', 'ReceiptOnly', 'PeriodEndOrPayment'
+                                        )),
+    threshold_type                      TEXT    NOT NULL CHECK (threshold_type IN (
+                                            'None', 'SingleTransaction', 'AnnualAggregate', 'SingleOrAnnualAggregate'
+                                        )),
+    threshold_aggregation_period        TEXT    NOT NULL CHECK (threshold_aggregation_period IN (
+                                            'None', 'PerTransaction', 'FinancialYear'
+                                        )),
     single_threshold_money_scaled       INTEGER NOT NULL DEFAULT 0 CHECK (single_threshold_money_scaled >= 0),
     aggregate_threshold_money_scaled    INTEGER NOT NULL DEFAULT 0 CHECK (aggregate_threshold_money_scaled >= 0),
+    calculation_base                    TEXT    NOT NULL CHECK (calculation_base IN (
+                                            'PreTaxTaxableValue', 'PostTaxInvoiceTotal', 'WholeAdvancePayment', 'ExcessOverThreshold'
+                                        )),
     rate_percentage_scaled              INTEGER NOT NULL CHECK (rate_percentage_scaled >= 0),
-    calculation_base                    TEXT    NOT NULL CHECK (calculation_base IN ('PreTaxTaxableValue', 'PostTaxInvoiceTotal')),
-    eligibility_conditions_json         TEXT    NOT NULL DEFAULT '{}',
-    source_reference                    TEXT    NOT NULL,
+    surcharge_applicable                INTEGER NOT NULL DEFAULT 0 CHECK (surcharge_applicable IN (0, 1)),
+    cess_applicable                     INTEGER NOT NULL DEFAULT 0 CHECK (cess_applicable IN (0, 1)),
+    rounding_method                     TEXT    NOT NULL DEFAULT 'NearestRupee' CHECK (rounding_method IN (
+                                            'CurrencyDisplayScale', 'NearestRupee', 'Section288BNearestTen', 'FloorRupee', 'CeilingRupee'
+                                        )),
+    source_url                          TEXT    NOT NULL CHECK (length(trim(source_url)) >= 8),
+    source_reference                    TEXT    NOT NULL CHECK (length(trim(source_reference)) >= 3),
     rule_version                        INTEGER NOT NULL DEFAULT 1 CHECK (rule_version >= 1),
+    review_status                       TEXT    NOT NULL DEFAULT 'PendingProfessionalReview'
+                                        CHECK (review_status IN ('Draft', 'PendingProfessionalReview', 'ApprovedByCA', 'Superseded')),
+    reviewed_by                         TEXT    NULL,
+    reviewed_at                         TEXT    NULL,
     is_active                           INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     created_at                          TEXT    NOT NULL,
     CHECK (effective_to IS NULL OR effective_from <= effective_to),
-    UNIQUE (applicable_act, tax_kind, section_code, effective_from, rule_version)
+    CHECK (
+        (tax_kind = 'TDS' AND trigger_event_type IN ('CreditOrPaymentEarlier', 'PaymentOnly', 'PeriodEndOrPayment'))
+        OR (tax_kind = 'TCS' AND trigger_event_type IN ('DebitOrReceiptEarlier', 'ReceiptOnly'))
+    ),
+    UNIQUE (rule_code, effective_from, rule_version)
 );
 
 CREATE TABLE items (
@@ -347,7 +398,7 @@ CREATE TABLE expense_categories (
 );
 
 -- ----------------------------------------------------------------------------
--- D. TRANSACTIONS (6 Tables)
+-- D. TRANSACTIONS & WITHHOLDING EVENT LEDGER (7 Tables)
 -- ----------------------------------------------------------------------------
 
 CREATE TABLE vouchers (
@@ -355,11 +406,11 @@ CREATE TABLE vouchers (
     financial_year_id               INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
     voucher_type                    TEXT    NOT NULL CHECK (voucher_type IN ('Sale', 'Purchase', 'SalesReturn', 'PurchaseReturn', 'Expense')),
     voucher_number                  TEXT    NOT NULL,
-    voucher_date                    TEXT    NOT NULL CHECK (voucher_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(voucher_date) = voucher_date),
+    voucher_date                    TEXT    NOT NULL CHECK (voucher_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(voucher_date) IS voucher_date),
     due_date                        TEXT    NULL CHECK (
                                         due_date IS NULL
                                         OR (due_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
-                                            AND date(due_date) = due_date)
+                                            AND date(due_date) IS due_date)
                                     ),
     party_id                        INTEGER NULL REFERENCES parties(party_id),
     expense_category_id             INTEGER NULL REFERENCES expense_categories(expense_category_id),
@@ -368,7 +419,7 @@ CREATE TABLE vouchers (
     original_voucher_date           TEXT    NULL CHECK (
                                         original_voucher_date IS NULL
                                         OR (original_voucher_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]'
-                                            AND date(original_voucher_date) = original_voucher_date)
+                                            AND date(original_voucher_date) IS original_voucher_date)
                                     ),
     party_name_snapshot             TEXT    NOT NULL DEFAULT '',
     party_gstin_snapshot            TEXT    NULL,
@@ -386,10 +437,10 @@ CREATE TABLE vouchers (
     cess_total_money_scaled         INTEGER NOT NULL DEFAULT 0 CHECK (cess_total_money_scaled >= 0),
     charges_total_money_scaled      INTEGER NOT NULL DEFAULT 0 CHECK (charges_total_money_scaled >= 0),
     round_off_money_scaled          INTEGER NOT NULL DEFAULT 0,
-    tds_rate_id                     INTEGER NULL REFERENCES withholding_tax_rates(withholding_rate_id),
+    tds_rule_id                     INTEGER NULL REFERENCES withholding_tax_rules(withholding_rule_id),
     tds_percentage_snapshot_scaled  INTEGER NOT NULL DEFAULT 0 CHECK (tds_percentage_snapshot_scaled >= 0),
     tds_money_scaled                INTEGER NOT NULL DEFAULT 0 CHECK (tds_money_scaled >= 0),
-    tcs_rate_id                     INTEGER NULL REFERENCES withholding_tax_rates(withholding_rate_id),
+    tcs_rule_id                     INTEGER NULL REFERENCES withholding_tax_rules(withholding_rule_id),
     tcs_percentage_snapshot_scaled  INTEGER NOT NULL DEFAULT 0 CHECK (tcs_percentage_snapshot_scaled >= 0),
     tcs_money_scaled                INTEGER NOT NULL DEFAULT 0 CHECK (tcs_money_scaled >= 0),
     -- Statutory Invoice Gross (for tax invoice printing and GSTR-1 invoice value)
@@ -443,8 +494,6 @@ BEGIN
         THEN RAISE(ABORT, 'DOC_INVALID_TRANSITION: Draft/Validated voucher cannot transition directly to Reversed.') END;
     SELECT CASE WHEN OLD.status IN ('Reversed', 'Cancelled')
         THEN RAISE(ABORT, 'DOC_IMMUTABLE: Reversed or Cancelled vouchers are permanently immutable.') END;
-    -- Posted vouchers may only update settlement cache fields or transition Posted -> Reversed/Cancelled
-    -- with EVERY accounting, party, tax, and snapshot column frozen.
     SELECT CASE WHEN OLD.status = 'Posted' AND NOT (
         NEW.status IN ('Posted', 'Reversed', 'Cancelled')
         AND OLD.financial_year_id = NEW.financial_year_id
@@ -473,10 +522,10 @@ BEGIN
         AND OLD.cess_total_money_scaled = NEW.cess_total_money_scaled
         AND OLD.charges_total_money_scaled = NEW.charges_total_money_scaled
         AND OLD.round_off_money_scaled = NEW.round_off_money_scaled
-        AND OLD.tds_rate_id IS NEW.tds_rate_id
+        AND OLD.tds_rule_id IS NEW.tds_rule_id
         AND OLD.tds_percentage_snapshot_scaled = NEW.tds_percentage_snapshot_scaled
         AND OLD.tds_money_scaled = NEW.tds_money_scaled
-        AND OLD.tcs_rate_id IS NEW.tcs_rate_id
+        AND OLD.tcs_rule_id IS NEW.tcs_rule_id
         AND OLD.tcs_percentage_snapshot_scaled = NEW.tcs_percentage_snapshot_scaled
         AND OLD.tcs_money_scaled = NEW.tcs_money_scaled
         AND OLD.grand_total_money_scaled = NEW.grand_total_money_scaled
@@ -641,7 +690,7 @@ CREATE TABLE payments (
     financial_year_id               INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
     payment_type                    TEXT    NOT NULL CHECK (payment_type IN ('Receipt', 'Payment')),
     payment_number                  TEXT    NOT NULL,
-    payment_date                    TEXT    NOT NULL CHECK (payment_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(payment_date) = payment_date),
+    payment_date                    TEXT    NOT NULL CHECK (payment_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(payment_date) IS payment_date),
     party_id                        INTEGER NOT NULL REFERENCES parties(party_id),
     account_id                      INTEGER NOT NULL REFERENCES accounts(account_id),
     -- Cheque mode & lifecycle excluded from v1 per ADR-001 PO-1
@@ -650,6 +699,7 @@ CREATE TABLE payments (
     amount_money_scaled             INTEGER NOT NULL CHECK (amount_money_scaled > 0),
     discount_money_scaled           INTEGER NOT NULL DEFAULT 0 CHECK (discount_money_scaled >= 0),
     write_off_money_scaled          INTEGER NOT NULL DEFAULT 0 CHECK (write_off_money_scaled >= 0),
+    withholding_tax_money_scaled    INTEGER NOT NULL DEFAULT 0 CHECK (withholding_tax_money_scaled >= 0),
     cached_unallocated_money_scaled INTEGER NOT NULL DEFAULT 0 CHECK (cached_unallocated_money_scaled >= 0),
     status                          TEXT    NOT NULL DEFAULT 'Draft' CHECK (status IN ('Draft', 'Validated', 'Posted', 'Reversed', 'Cancelled')),
     posted_at                       TEXT    NULL,
@@ -703,6 +753,7 @@ BEGIN
         AND OLD.amount_money_scaled = NEW.amount_money_scaled
         AND OLD.discount_money_scaled = NEW.discount_money_scaled
         AND OLD.write_off_money_scaled = NEW.write_off_money_scaled
+        AND OLD.withholding_tax_money_scaled = NEW.withholding_tax_money_scaled
         AND OLD.created_at = NEW.created_at
         AND OLD.posted_at IS NEW.posted_at
     ) THEN RAISE(ABORT, 'DOC_IMMUTABLE: Posted payment core fields cannot be edited; use controlled reversal.') END;
@@ -723,7 +774,7 @@ CREATE TABLE payment_allocations (
     allocated_money_scaled      INTEGER NOT NULL CHECK (allocated_money_scaled > 0),
     discount_money_scaled       INTEGER NOT NULL DEFAULT 0 CHECK (discount_money_scaled >= 0),
     write_off_money_scaled      INTEGER NOT NULL DEFAULT 0 CHECK (write_off_money_scaled >= 0),
-    allocation_date             TEXT    NOT NULL CHECK (allocation_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(allocation_date) = allocation_date),
+    allocation_date             TEXT    NOT NULL CHECK (allocation_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(allocation_date) IS allocation_date),
     is_reversed                 INTEGER NOT NULL DEFAULT 0 CHECK (is_reversed IN (0, 1)),
     reversed_at                 TEXT    NULL,
     created_at                  TEXT    NOT NULL
@@ -778,14 +829,14 @@ BEGIN
 END;
 
 -- ----------------------------------------------------------------------------
--- E. INVENTORY & FIFO LAYERS (3 Tables)
+-- E. INVENTORY & FIFO LAYERS (3 Tables — Hardened DB-02)
 -- ----------------------------------------------------------------------------
 
 CREATE TABLE stock_movements (
     movement_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     financial_year_id           INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
     item_id                     INTEGER NOT NULL REFERENCES items(item_id),
-    movement_date               TEXT    NOT NULL CHECK (movement_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(movement_date) = movement_date),
+    movement_date               TEXT    NOT NULL CHECK (movement_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(movement_date) IS movement_date),
     movement_type               TEXT    NOT NULL
                                 CHECK (movement_type IN (
                                     'Opening', 'Purchase', 'Sale', 'SalesReturn',
@@ -853,10 +904,83 @@ CREATE TABLE stock_lots (
     original_quantity_scaled    INTEGER NOT NULL CHECK (original_quantity_scaled > 0),
     remaining_quantity_scaled   INTEGER NOT NULL CHECK (remaining_quantity_scaled >= 0),
     unit_cost_money_scaled      INTEGER NOT NULL CHECK (unit_cost_money_scaled >= 0),
-    received_at                 TEXT    NOT NULL CHECK (received_at GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(received_at) = received_at),
+    received_at                 TEXT    NOT NULL CHECK (received_at GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(received_at) IS received_at),
     created_at                  TEXT    NOT NULL,
     CHECK (remaining_quantity_scaled <= original_quantity_scaled)
 );
+
+CREATE TABLE stock_lot_allocations (
+    lot_allocation_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    stock_lot_id                INTEGER NOT NULL REFERENCES stock_lots(stock_lot_id),
+    movement_id                 INTEGER NOT NULL REFERENCES stock_movements(movement_id),
+    allocation_kind             TEXT    NOT NULL
+                                CHECK (allocation_kind IN (
+                                    'Consumption',
+                                    'SalesReturnRestore',
+                                    'PurchaseReturnReverse',
+                                    'AdjustmentReduce',
+                                    'ReversalRestore',
+                                    'ReversalConsume'
+                                )),
+    quantity_scaled             INTEGER NOT NULL CHECK (quantity_scaled > 0),
+    unit_cost_money_scaled      INTEGER NOT NULL CHECK (unit_cost_money_scaled >= 0),
+    total_cost_money_scaled     INTEGER NOT NULL CHECK (total_cost_money_scaled >= 0),
+    reference_allocation_id     INTEGER NULL REFERENCES stock_lot_allocations(lot_allocation_id),
+    created_at                  TEXT    NOT NULL
+);
+
+-- DB-02: Validate new stock_lots against their inbound source movement and FY lock
+CREATE TRIGGER trg_stock_lots_insert_guard
+BEFORE INSERT ON stock_lots
+FOR EACH ROW
+BEGIN
+    SELECT CASE WHEN NEW.remaining_quantity_scaled <> NEW.original_quantity_scaled
+        THEN RAISE(ABORT, 'STOCK_LOT_INIT_MISMATCH: New stock_lot must start with remaining_quantity_scaled equal to original_quantity_scaled.') END;
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM stock_movements sm
+        WHERE sm.movement_id = NEW.source_movement_id
+          AND sm.item_id = NEW.item_id
+          AND sm.movement_type IN ('Opening', 'Purchase', 'AdjustmentAdd', 'SalesReturn')
+          AND sm.quantity_delta_scaled = NEW.original_quantity_scaled
+          AND sm.unit_cost_money_scaled = NEW.unit_cost_money_scaled
+          AND sm.movement_date = NEW.received_at
+          AND sm.is_reversed = 0
+    ) THEN RAISE(ABORT, 'STOCK_LOT_INVALID_SOURCE: stock_lot must match an active inbound stock_movements row (item, qty, cost, date).') END;
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM stock_movements sm
+        JOIN financial_years fy ON fy.financial_year_id = sm.financial_year_id
+        WHERE sm.movement_id = NEW.source_movement_id AND fy.status = 'Locked'
+    ) THEN RAISE(ABORT, 'FY_LOCKED: Cannot create stock_lot from a movement in a locked financial year.') END;
+END;
+
+-- DB-02: Freeze ALL immutable lot identity fields AND require remaining_quantity_scaled
+-- to equal exact algebraic reconciliation against stock_lot_allocations!
+-- (Allows legitimate cross-FY consumption of carryover lots from prior locked FYs,
+--  because FY locking is enforced on the NEW movement/allocation row!)
+CREATE TRIGGER trg_stock_lots_immutable_update
+BEFORE UPDATE ON stock_lots
+FOR EACH ROW
+BEGIN
+    SELECT CASE WHEN
+        OLD.stock_lot_id <> NEW.stock_lot_id
+        OR OLD.item_id <> NEW.item_id
+        OR OLD.source_movement_id <> NEW.source_movement_id
+        OR OLD.original_quantity_scaled <> NEW.original_quantity_scaled
+        OR OLD.unit_cost_money_scaled <> NEW.unit_cost_money_scaled
+        OR OLD.received_at <> NEW.received_at
+        OR OLD.created_at <> NEW.created_at
+    THEN RAISE(ABORT, 'STOCK_LOT_IMMUTABLE: stock_lots identity fields (item, source_movement, original_qty, unit_cost, received_at, created_at) cannot be modified.') END;
+
+    SELECT CASE WHEN NEW.remaining_quantity_scaled <> (
+        OLD.original_quantity_scaled
+        - COALESCE((SELECT SUM(quantity_scaled) FROM stock_lot_allocations
+                    WHERE stock_lot_id = OLD.stock_lot_id
+                      AND allocation_kind IN ('Consumption', 'PurchaseReturnReverse', 'AdjustmentReduce', 'ReversalConsume')), 0)
+        + COALESCE((SELECT SUM(quantity_scaled) FROM stock_lot_allocations
+                    WHERE stock_lot_id = OLD.stock_lot_id
+                      AND allocation_kind IN ('SalesReturnRestore', 'ReversalRestore')), 0)
+    ) THEN RAISE(ABORT, 'STOCK_LOT_ALLOCATION_MISMATCH: remaining_quantity_scaled must exactly match original_quantity_scaled reconciled against stock_lot_allocations.') END;
+END;
 
 CREATE TRIGGER trg_stock_lots_no_delete
 BEFORE DELETE ON stock_lots
@@ -865,29 +989,60 @@ BEGIN
     SELECT RAISE(ABORT, 'STOCK_IMMUTABLE: stock_lots rows cannot be deleted.');
 END;
 
-CREATE TABLE stock_lot_allocations (
-    lot_allocation_id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    stock_lot_id                INTEGER NOT NULL REFERENCES stock_lots(stock_lot_id),
-    movement_id                 INTEGER NOT NULL REFERENCES stock_movements(movement_id),
-    allocation_kind             TEXT    NOT NULL
-                                CHECK (allocation_kind IN ('Consumption', 'SalesReturnRestore', 'PurchaseReturnReverse', 'AdjustmentReduce', 'ReversalRestore')),
-    quantity_scaled             INTEGER NOT NULL CHECK (quantity_scaled > 0),
-    unit_cost_money_scaled      INTEGER NOT NULL CHECK (unit_cost_money_scaled >= 0),
-    total_cost_money_scaled     INTEGER NOT NULL CHECK (total_cost_money_scaled >= 0),
-    reference_allocation_id     INTEGER NULL REFERENCES stock_lot_allocations(lot_allocation_id),
-    created_at                  TEXT    NOT NULL
-);
-
-CREATE TRIGGER trg_stock_lot_allocations_fy_guard_insert
+-- DB-02: Guard stock_lot_allocations inserts (FY lock, item/cost match, over-consumption,
+-- deterministic return reference & cumulative return cap accounting for reversed returns!)
+CREATE TRIGGER trg_stock_lot_allocations_insert_guard
 BEFORE INSERT ON stock_lot_allocations
 FOR EACH ROW
-WHEN EXISTS (
-    SELECT 1 FROM stock_movements sm
-    JOIN financial_years fy ON fy.financial_year_id = sm.financial_year_id
-    WHERE sm.movement_id = NEW.movement_id AND fy.status = 'Locked'
-)
 BEGIN
-    SELECT RAISE(ABORT, 'FY_LOCKED: Cannot insert stock_lot_allocations in a locked financial year.');
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM stock_movements sm
+        JOIN financial_years fy ON fy.financial_year_id = sm.financial_year_id
+        WHERE sm.movement_id = NEW.movement_id AND fy.status = 'Locked'
+    ) THEN RAISE(ABORT, 'FY_LOCKED: Cannot insert stock_lot_allocations in a locked financial year.') END;
+
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM stock_lots sl
+        JOIN stock_movements sm ON sm.movement_id = NEW.movement_id
+        WHERE sl.stock_lot_id = NEW.stock_lot_id AND sl.item_id = sm.item_id
+    ) THEN RAISE(ABORT, 'STOCK_ALLOC_ITEM_MISMATCH: Allocation lot item_id must match movement item_id.') END;
+
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM stock_lots sl
+        WHERE sl.stock_lot_id = NEW.stock_lot_id AND sl.unit_cost_money_scaled <> NEW.unit_cost_money_scaled
+    ) THEN RAISE(ABORT, 'STOCK_ALLOC_COST_MISMATCH: Allocation unit_cost_money_scaled must match parent stock_lot unit cost.') END;
+
+    -- Deducting allocations cannot exceed current lot remaining quantity
+    SELECT CASE WHEN NEW.allocation_kind IN ('Consumption', 'PurchaseReturnReverse', 'AdjustmentReduce', 'ReversalConsume')
+                AND NEW.quantity_scaled > (SELECT remaining_quantity_scaled FROM stock_lots WHERE stock_lot_id = NEW.stock_lot_id)
+        THEN RAISE(ABORT, 'STOCK_OVER_CONSUMPTION: Outbound or purchase-return allocation exceeds lot remaining_quantity_scaled.') END;
+
+    -- Restoring allocations cannot cause lot remaining_quantity_scaled to exceed original_quantity_scaled
+    SELECT CASE WHEN NEW.allocation_kind IN ('SalesReturnRestore', 'ReversalRestore')
+                AND ((SELECT remaining_quantity_scaled FROM stock_lots WHERE stock_lot_id = NEW.stock_lot_id) + NEW.quantity_scaled)
+                    > (SELECT original_quantity_scaled FROM stock_lots WHERE stock_lot_id = NEW.stock_lot_id)
+        THEN RAISE(ABORT, 'STOCK_OVER_RESTORATION: Restoration exceeds stock_lot original_quantity_scaled.') END;
+
+    -- Linked SalesReturnRestore MUST reference an existing Consumption row on the same lot
+    -- and net cumulative restores (minus any reversed returns) cannot exceed original consumed quantity
+    SELECT CASE WHEN NEW.allocation_kind = 'SalesReturnRestore' AND NOT EXISTS (
+        SELECT 1 FROM stock_lot_allocations orig
+        WHERE orig.lot_allocation_id = NEW.reference_allocation_id
+          AND orig.stock_lot_id = NEW.stock_lot_id
+          AND orig.allocation_kind = 'Consumption'
+    ) THEN RAISE(ABORT, 'STOCK_RETURN_INVALID_REF: SalesReturnRestore must reference a Consumption allocation on the same stock_lot.') END;
+
+    SELECT CASE WHEN NEW.allocation_kind = 'SalesReturnRestore' AND (
+        COALESCE((SELECT SUM(quantity_scaled) FROM stock_lot_allocations
+                  WHERE reference_allocation_id = NEW.reference_allocation_id
+                    AND allocation_kind IN ('SalesReturnRestore', 'ReversalRestore')), 0)
+        - COALESCE((SELECT SUM(rc.quantity_scaled) FROM stock_lot_allocations rc
+                    JOIN stock_lot_allocations sr ON sr.lot_allocation_id = rc.reference_allocation_id
+                    WHERE rc.allocation_kind = 'ReversalConsume'
+                      AND sr.reference_allocation_id = NEW.reference_allocation_id), 0)
+        + NEW.quantity_scaled
+    ) > (SELECT quantity_scaled FROM stock_lot_allocations WHERE lot_allocation_id = NEW.reference_allocation_id)
+        THEN RAISE(ABORT, 'STOCK_RETURN_EXCEEDS_CONSUMED: Cumulative net sales return quantity exceeds referenced sale allocation.') END;
 END;
 
 CREATE TRIGGER trg_stock_lot_allocations_no_update
@@ -912,11 +1067,11 @@ CREATE TABLE journal_entries (
     journal_entry_id            INTEGER PRIMARY KEY AUTOINCREMENT,
     entry_number                TEXT    NOT NULL,
     financial_year_id           INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
-    entry_date                  TEXT    NOT NULL CHECK (entry_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(entry_date) = entry_date),
+    entry_date                  TEXT    NOT NULL CHECK (entry_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(entry_date) IS entry_date),
     source_type                 TEXT    NOT NULL
                                 CHECK (source_type IN (
                                     'OpeningBalance', 'Voucher', 'Payment', 'BankTransfer',
-                                    'StockAdjustment', 'ManualJournal', 'Reversal'
+                                    'StockAdjustment', 'WithholdingEvent', 'ManualJournal', 'Reversal'
                                 )),
     source_id                   INTEGER NULL,
     -- ChequeClear / ChequeBounce excluded from v1 per ADR-001 PO-1
@@ -935,7 +1090,6 @@ CREATE TABLE journal_entries (
     )
 );
 
--- Prevents duplicate posting of the same (source_type, source_id, posting_action) even with different posting_key strings.
 CREATE UNIQUE INDEX uq_journal_entries_source_action
     ON journal_entries (source_type, source_id, posting_action)
     WHERE source_id IS NOT NULL;
@@ -1050,6 +1204,164 @@ BEGIN
 END;
 
 -- ----------------------------------------------------------------------------
+-- D2. STATUTORY WITHHOLDING EVENT LEDGER (TAX-01 — Linked to GL & Rules)
+-- ----------------------------------------------------------------------------
+
+CREATE TABLE withholding_events (
+    withholding_event_id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    financial_year_id                    INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
+    party_id                             INTEGER NOT NULL REFERENCES parties(party_id),
+    tax_kind                             TEXT    NOT NULL CHECK (tax_kind IN ('TDS', 'TCS')),
+    event_kind                           TEXT    NOT NULL CHECK (event_kind IN ('Recognition', 'Adjustment', 'Reversal')),
+    source_event_kind                    TEXT    NOT NULL CHECK (source_event_kind IN (
+                                             'VoucherCredit', 'VoucherDebit', 'AdvancePayment', 'AdvanceReceipt',
+                                             'PartialPayment', 'PartialReceipt', 'Reversal', 'Adjustment'
+                                         )),
+    voucher_id                           INTEGER NULL REFERENCES vouchers(voucher_id),
+    payment_id                           INTEGER NULL REFERENCES payments(payment_id),
+    reversed_event_id                    INTEGER NULL REFERENCES withholding_events(withholding_event_id),
+    journal_entry_id                     INTEGER NULL REFERENCES journal_entries(journal_entry_id),
+    -- Separate statutory date columns (TAX-01: never collapse into voucher_date alone)
+    document_date                        TEXT    NULL CHECK (document_date IS NULL OR (document_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(document_date) IS document_date)),
+    posting_date                         TEXT    NOT NULL CHECK (posting_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(posting_date) IS posting_date),
+    statutory_credit_or_debit_date       TEXT    NULL CHECK (statutory_credit_or_debit_date IS NULL OR (statutory_credit_or_debit_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(statutory_credit_or_debit_date) IS statutory_credit_or_debit_date)),
+    payment_or_receipt_date              TEXT    NULL CHECK (payment_or_receipt_date IS NULL OR (payment_or_receipt_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(payment_or_receipt_date) IS payment_or_receipt_date)),
+    withholding_recognition_date         TEXT    NOT NULL CHECK (withholding_recognition_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(withholding_recognition_date) IS withholding_recognition_date),
+    deposit_due_date                     TEXT    NOT NULL CHECK (deposit_due_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(deposit_due_date) IS deposit_due_date),
+    -- Rule reference + immutable statutory rule snapshot (TAX-02 historical reproducibility)
+    withholding_rule_id                  INTEGER NOT NULL REFERENCES withholding_tax_rules(withholding_rule_id),
+    rule_code_snapshot                   TEXT    NOT NULL,
+    statutory_regime_snapshot            TEXT    NOT NULL CHECK (statutory_regime_snapshot IN ('IT_ACT_1961', 'IT_ACT_2025')),
+    section_code_snapshot                TEXT    NOT NULL,
+    table_item_ref_snapshot              TEXT    NULL,
+    trigger_event_type_snapshot          TEXT    NOT NULL,
+    pan_condition_snapshot               TEXT    NOT NULL CHECK (pan_condition_snapshot IN ('ValidPanFurnished', 'PanMissingOrInoperative')),
+    calculation_base_snapshot            TEXT    NOT NULL,
+    rounding_method_snapshot             TEXT    NOT NULL,
+    rate_percentage_snapshot_scaled      INTEGER NOT NULL CHECK (rate_percentage_snapshot_scaled >= 0),
+    rule_version_snapshot                INTEGER NOT NULL CHECK (rule_version_snapshot >= 1),
+    -- Base & duplicate-prevention amounts
+    gross_event_amount_money_scaled      INTEGER NOT NULL CHECK (gross_event_amount_money_scaled >= 0),
+    taxable_base_money_scaled            INTEGER NOT NULL CHECK (taxable_base_money_scaled >= 0),
+    already_withheld_base_money_scaled   INTEGER NOT NULL DEFAULT 0 CHECK (already_withheld_base_money_scaled >= 0),
+    net_withholding_base_money_scaled    INTEGER NOT NULL CHECK (net_withholding_base_money_scaled >= 0),
+    withholding_tax_money_scaled         INTEGER NOT NULL CHECK (withholding_tax_money_scaled >= 0),
+    status                               TEXT    NOT NULL DEFAULT 'Draft' CHECK (status IN ('Draft', 'Posted', 'Reversed')),
+    created_at                           TEXT    NOT NULL,
+    posted_at                            TEXT    NULL,
+    CHECK (voucher_id IS NOT NULL OR payment_id IS NOT NULL),
+    CHECK (event_kind <> 'Reversal' OR reversed_event_id IS NOT NULL)
+);
+
+-- Prevent duplicate active Recognition for the same voucher + tax_kind or advance payment + tax_kind
+CREATE UNIQUE INDEX uq_wht_event_voucher_recognition
+    ON withholding_events (voucher_id, tax_kind)
+    WHERE voucher_id IS NOT NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
+
+CREATE UNIQUE INDEX uq_wht_event_payment_recognition
+    ON withholding_events (payment_id, tax_kind)
+    WHERE payment_id IS NOT NULL AND event_kind = 'Recognition' AND status <> 'Reversed';
+
+CREATE TRIGGER trg_wht_events_insert_guard
+BEFORE INSERT ON withholding_events
+FOR EACH ROW
+BEGIN
+    SELECT CASE WHEN NEW.status <> 'Draft'
+        THEN RAISE(ABORT, 'WHT_INSERT_DRAFT_ONLY: New withholding_events must enter as Draft before posting.') END;
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM financial_years WHERE financial_year_id = NEW.financial_year_id AND status = 'Locked'
+    ) THEN RAISE(ABORT, 'FY_LOCKED: Cannot create withholding event in a locked financial year.') END;
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM financial_years WHERE financial_year_id = NEW.financial_year_id
+          AND (NEW.withholding_recognition_date < start_date OR NEW.withholding_recognition_date > end_date)
+    ) THEN RAISE(ABORT, 'FY_DATE_RANGE: withholding_recognition_date must fall within the financial year date range.') END;
+    -- Enforce effective-date validity of selected rule on withholding_recognition_date!
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM withholding_tax_rules r
+        WHERE r.withholding_rule_id = NEW.withholding_rule_id
+          AND r.tax_kind = NEW.tax_kind
+          AND NEW.withholding_recognition_date >= r.effective_from
+          AND (r.effective_to IS NULL OR NEW.withholding_recognition_date <= r.effective_to)
+    ) THEN RAISE(ABORT, 'WHT_RULE_EFFECTIVE_DATE_MISMATCH: Selected withholding rule is not effective on withholding_recognition_date.') END;
+END;
+
+CREATE TRIGGER trg_wht_events_update_guard
+BEFORE UPDATE ON withholding_events
+FOR EACH ROW
+BEGIN
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM financial_years
+        WHERE financial_year_id IN (OLD.financial_year_id, NEW.financial_year_id) AND status = 'Locked'
+    ) THEN RAISE(ABORT, 'FY_LOCKED: Cannot modify withholding event in a locked financial year.') END;
+    SELECT CASE WHEN OLD.status = 'Reversed'
+        THEN RAISE(ABORT, 'WHT_IMMUTABLE: Reversed withholding events are permanently immutable.') END;
+    SELECT CASE WHEN OLD.status = 'Posted' AND NOT (
+        NEW.status = 'Reversed'
+        AND OLD.financial_year_id = NEW.financial_year_id
+        AND OLD.party_id = NEW.party_id
+        AND OLD.tax_kind = NEW.tax_kind
+        AND OLD.event_kind = NEW.event_kind
+        AND OLD.source_event_kind = NEW.source_event_kind
+        AND OLD.voucher_id IS NEW.voucher_id
+        AND OLD.payment_id IS NEW.payment_id
+        AND OLD.withholding_recognition_date = NEW.withholding_recognition_date
+        AND OLD.withholding_rule_id = NEW.withholding_rule_id
+        AND OLD.rate_percentage_snapshot_scaled = NEW.rate_percentage_snapshot_scaled
+        AND OLD.withholding_tax_money_scaled = NEW.withholding_tax_money_scaled
+        AND OLD.created_at = NEW.created_at
+        AND OLD.posted_at IS NEW.posted_at
+    ) THEN RAISE(ABORT, 'WHT_IMMUTABLE: Posted withholding_events cannot be edited; only Posted->Reversed is permitted.') END;
+END;
+
+CREATE TRIGGER trg_wht_events_no_delete
+BEFORE DELETE ON withholding_events
+FOR EACH ROW
+WHEN OLD.status IN ('Posted', 'Reversed')
+BEGIN
+    SELECT RAISE(ABORT, 'WHT_IMMUTABLE: Posted or Reversed withholding_events cannot be deleted.');
+END;
+
+-- TAX-02: Protect historical withholding_tax_rules from retroactive mutation once referenced!
+CREATE TRIGGER trg_wht_rules_immutable_if_referenced_update
+BEFORE UPDATE ON withholding_tax_rules
+FOR EACH ROW
+WHEN EXISTS (SELECT 1 FROM withholding_events WHERE withholding_rule_id = OLD.withholding_rule_id)
+  OR EXISTS (SELECT 1 FROM vouchers WHERE tds_rule_id = OLD.withholding_rule_id OR tcs_rule_id = OLD.withholding_rule_id)
+BEGIN
+    SELECT CASE WHEN
+        OLD.rule_code <> NEW.rule_code
+        OR OLD.statutory_regime <> NEW.statutory_regime
+        OR OLD.tax_kind <> NEW.tax_kind
+        OR OLD.section_code <> NEW.section_code
+        OR OLD.table_item_ref IS NOT NEW.table_item_ref
+        OR OLD.effective_from <> NEW.effective_from
+        OR OLD.payer_eligibility <> NEW.payer_eligibility
+        OR OLD.payee_eligibility <> NEW.payee_eligibility
+        OR OLD.pan_condition <> NEW.pan_condition
+        OR OLD.trigger_event_type <> NEW.trigger_event_type
+        OR OLD.threshold_type <> NEW.threshold_type
+        OR OLD.threshold_aggregation_period <> NEW.threshold_aggregation_period
+        OR OLD.single_threshold_money_scaled <> NEW.single_threshold_money_scaled
+        OR OLD.aggregate_threshold_money_scaled <> NEW.aggregate_threshold_money_scaled
+        OR OLD.calculation_base <> NEW.calculation_base
+        OR OLD.rate_percentage_scaled <> NEW.rate_percentage_scaled
+        OR OLD.surcharge_applicable <> NEW.surcharge_applicable
+        OR OLD.cess_applicable <> NEW.cess_applicable
+        OR OLD.rounding_method <> NEW.rounding_method
+        OR OLD.rule_version <> NEW.rule_version
+    THEN RAISE(ABORT, 'WHT_RULE_IMMUTABLE: Referenced withholding rules cannot be altered retroactively; create a new effective-dated rule version instead.') END;
+END;
+
+CREATE TRIGGER trg_wht_rules_no_delete_if_referenced
+BEFORE DELETE ON withholding_tax_rules
+FOR EACH ROW
+WHEN EXISTS (SELECT 1 FROM withholding_events WHERE withholding_rule_id = OLD.withholding_rule_id)
+  OR EXISTS (SELECT 1 FROM vouchers WHERE tds_rule_id = OLD.withholding_rule_id OR tcs_rule_id = OLD.withholding_rule_id)
+BEGIN
+    SELECT RAISE(ABORT, 'WHT_RULE_IMMUTABLE: Referenced withholding rules cannot be deleted.');
+END;
+
+-- ----------------------------------------------------------------------------
 -- G. APPROVED v1 OPERATIONAL EXTENSION TABLES (3 Tables)
 -- ----------------------------------------------------------------------------
 
@@ -1057,7 +1369,7 @@ CREATE TABLE bank_transfers (
     transfer_id             INTEGER PRIMARY KEY AUTOINCREMENT,
     financial_year_id       INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
     transfer_number         TEXT    NOT NULL,
-    transfer_date           TEXT    NOT NULL CHECK (transfer_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(transfer_date) = transfer_date),
+    transfer_date           TEXT    NOT NULL CHECK (transfer_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(transfer_date) IS transfer_date),
     from_account_id         INTEGER NOT NULL REFERENCES accounts(account_id),
     to_account_id           INTEGER NOT NULL REFERENCES accounts(account_id),
     amount_money_scaled     INTEGER NOT NULL CHECK (amount_money_scaled > 0),
@@ -1128,7 +1440,7 @@ CREATE TABLE stock_adjustments (
     adjustment_id           INTEGER PRIMARY KEY AUTOINCREMENT,
     financial_year_id       INTEGER NOT NULL REFERENCES financial_years(financial_year_id),
     adjustment_number       TEXT    NOT NULL,
-    adjustment_date         TEXT    NOT NULL CHECK (adjustment_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(adjustment_date) = adjustment_date),
+    adjustment_date         TEXT    NOT NULL CHECK (adjustment_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(adjustment_date) IS adjustment_date),
     reason                  TEXT    NOT NULL CHECK (length(trim(reason)) >= 1),
     status                  TEXT    NOT NULL DEFAULT 'Draft' CHECK (status IN ('Draft', 'Validated', 'Posted', 'Reversed', 'Cancelled')),
     posted_at               TEXT    NULL,
@@ -1227,7 +1539,7 @@ BEGIN
 END;
 
 -- ----------------------------------------------------------------------------
--- H. HIGH-IMPACT INDEXES (20 Explicit Indexes including 3 Partial Unique Indexes)
+-- H. HIGH-IMPACT INDEXES
 -- ----------------------------------------------------------------------------
 
 CREATE INDEX idx_vouchers_fy_type_date       ON vouchers(financial_year_id, voucher_type, voucher_date);
@@ -1245,6 +1557,6 @@ CREATE INDEX idx_journal_entries_date        ON journal_entries(entry_date, fina
 CREATE INDEX idx_journal_lines_account       ON journal_lines(account_id, journal_entry_id);
 CREATE INDEX idx_journal_lines_party         ON journal_lines(party_id) WHERE party_id IS NOT NULL;
 CREATE INDEX idx_tax_rates_effective         ON tax_rates(tax_type, effective_from, effective_to);
-CREATE INDEX idx_wht_rates_effective         ON withholding_tax_rates(tax_kind, section_code, effective_from, effective_to);
+CREATE INDEX idx_wht_rules_effective         ON withholding_tax_rules(tax_kind, statutory_regime, section_code, effective_from, effective_to);
+CREATE INDEX idx_wht_events_party_fy_date    ON withholding_events(party_id, financial_year_id, tax_kind, withholding_recognition_date);
 CREATE INDEX idx_audit_logs_entity           ON audit_logs(entity_type, entity_id, occurred_at);
-

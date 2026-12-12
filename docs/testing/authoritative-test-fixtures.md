@@ -1,153 +1,104 @@
-# LedgerDesk — Authoritative Test Fixtures & Verification Catalog (Phase 7.5.1 Baseline)
+# LedgerDesk — Authoritative Test Fixtures & Regression Catalog (Phase 7.5.2 Baseline)
 
-**Document ID:** `TEST-SPEC-7.5.1`  
+**Document ID:** `TEST-SPEC-7.5.2`  
 **Gate Coverage:** `G7` (Deterministic Test Fixtures)  
-**Status:** Authoritative Regression Baseline — Incorporates `ADR-001` (`PO-1`–`PO-4`), Audit Patches `1A`–`2B`, Net AR/AP Settlement, and Restore Fault Injection (`BKP-FI-01`–`07`)  
-**Related Documents:** [numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md), [accounting-and-fifo-spec.md](../accounting/accounting-and-fifo-spec.md), [backup-and-restore-spec.md](../database/backup-and-restore-spec.md), [v1-scope-and-delivery.md](../decisions/v1-scope-and-delivery.md)
+**Status:** Authoritative Regression Baseline — Incorporates `DB-01`, `DB-02`, `DB-03`, `TAX-01`, `TAX-02`, `BKP-FI-01`–`12`, and `ADR-001` (`PO-1`–`PO-4`)  
+**Related Documents:** [numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md), [accounting-and-fifo-spec.md](../accounting/accounting-and-fifo-spec.md), [tax-and-statutory-spec.md](../accounting/tax-and-statutory-spec.md), [registry-schema.sql](../database/registry-schema.sql), [company-schema.sql](../database/company-schema.sql), [backup-and-restore-spec.md](../database/backup-and-restore-spec.md)
 
 ---
 
-## 1. Fixture Completeness Policy (`TST-RULE-01`)
+## 1. Execution Status Legend (Strict Honesty Policy)
 
-Every financial integration test in `LedgerDesk.Integration.Tests` MUST explicitly declare:
-1. Complete initial database state (Company profile, FY, COA, effective-dated tax/WHT rates, parties, items).
-2. All opening balances and opening FIFO stock layers.
-3. All source vouchers (lines, charges, tax breakups, rounding policy snapshot, statutory `grand_total`, and `net_party_amount`).
-4. All payment allocations, discounts, write-offs, and unallocated advances.
-5. All inventory movements (`stock_movements`, `stock_lots`, `stock_lot_allocations`).
-6. Exact expected double-entry `journal_entries` + `journal_lines` ($\sum \text{Dr} \equiv \sum \text{Cr}$ to `0` storage ticks).
-7. Exact expected party balances, stock layers, Trial Balance, P&L, and Balance Sheet totals.
-
-Any future change to an authoritative expected value requires a written change record justifying the accounting or statutory basis.
+No fixture is marked `Passed` unless it was actually executed and observed:
+- **`Designed`** — Authored and algebraically checked on paper; not yet executed in code or SQLite.
+- **`Executed (In-Memory SQLite)` / `Passed (SQLite :memory:)`** — SQL constraint/trigger behavior executed and observed against transient Python SQLite `3.45.3` `:memory:` during Phase 7.5.2; still requires full C#/xUnit/file-backed SQLite execution in M2–M4.
+- **`Executed (Python Math)`** — Arithmetic independently verified in Python decimal during Phase 7.5; not yet executed in xUnit or against SQLite.
+- **`Passed` / `Failed` / `Blocked`** — Reserved for actual observed execution results.
 
 ---
 
-## 2. Core Calculation, Accounting & FIFO Fixtures (Mathematically Verified in Python; Pending xUnit / SQLite Execution)
+## 2. Core Accounting, Tax & FIFO Regression Fixtures (`TST-PUR-01`–`TST-STK-RET-02`)
 
-> **Honest Verification Status:** Fixtures `2.1`–`2.8` below were independently recomputed in exact decimal arithmetic (`MONEY_SCALE = 10,000`, Trial Balance `Dr = Cr = ₹26,279.70`, Balance Sheet `Assets = ₹7,256.08`, `0` ticks diff) during the Phase 7.5 audit ([06-test-fixture-verification.md](../audit-history/phase7.5-audit/06-test-fixture-verification.md)). They have **NOT yet been executed against SQLite or xUnit**; execution in `LedgerDesk.Calculations.Tests` and `LedgerDesk.Integration.Tests` is mandatory in Milestones 2 and 4.
+### 2.1 Core Verified Calculation Set (`Executed (Python Math)` in Phase 7.5; `Designed` for xUnit/SQLite)
+1. **`TST-PUR-01` (Capitalized Freight Purchase):** 20 × ₹110, 5% disc (`₹110`), Taxable `₹2,090`, IGST 18% `₹376.20`, Freight `₹100` + IGST `₹18`, RO `-₹0.20` → `grand_total = net_party_amount = ₹2,584.00`, Inventory `₹2,190.00`, FIFO lot unit cost **`₹109.50`**, JE `Dr = Cr = ₹2,584.20`.
+2. **`TST-PUR-01B` (Expensed Freight Purchase):** Same inputs with `cost_treatment = 'Expense'` → Inventory `₹2,090.00` (**`₹104.50/unit`**), Freight-In Expense `₹100.00`, JE `Dr = Cr = ₹2,584.20`.
+3. **`TST-SAL-01` (Intra-State Sale + Cess + RO):** 15 × ₹150, 10% disc, Taxable `₹2,025`, CGST `₹182.25`, SGST `₹182.25`, Cess `₹30`, RO `+₹0.50` → `grand_total = net_party_amount = ₹2,420.00`.
+4. **`TST-SAL-02` (Tax-Inclusive Sale):** 2 × ₹1,180 incl, 18% GST, 10% disc on exclusive base (`₹2,000` → `₹1,800` + `₹324`) → **`₹2,124.00`**.
+5. **`TST-RET-01` (Sales Return):** 3 × ₹150, 10% disc, Taxable `₹405`, CGST `₹36.45`, SGST `₹36.45`, Cess `₹6`, RO `+₹0.10` → **`₹484.00`**.
+6. **`TST-RET-02` (Purchase Return):** 2 × ₹110, 5% disc, Taxable `₹209`, IGST `₹37.62`, RO `+₹0.38` → **`₹247.00`**.
+7. **`TST-BAL-01` & `TST-BAL-01B` (Party Balances):** Alpha `+2,420 - 1,000 - 20 - 484 = ₹916.00 Dr`; Beta `-2,584 + 1,584 + 247 = ₹753.00 Cr`. Separate advance fixture `TST-BAL-01B`: Alpha receipt `₹2,000 + ₹20` → **`₹84.00 Cr` Advance**.
+8. **`TST-STK-01` (FIFO Full Trace):** Open `10 @ ₹600` + Pur `20 @ ₹104.50` − Sale `15` (COGS `₹6,522.50`) + Sales Return `3` (from Lot 2, `₹313.50`) − Pur Return `2` − Adj `1` → Closing **`15 @ ₹104.50 = ₹1,567.50`**, Trial Balance `₹26,279.70`, Balance Sheet `Assets ₹7,256.08` (`0` ticks diff).
 
-### 2.1 `TST-PUR-01` — Inter-State Purchase with Capitalized Freight
-- **Inputs:** Qty `20`, Unit Price `₹110.00` Excl, Discount `5%`, Goods IGST `18%` (recoverable), Freight `₹100.00` + `18%` IGST (recoverable), Freight `cost_treatment = 'CapitalizeToInventory'`, Final Round-Off `-₹0.20`.
-- **Expected:** Gross `₹2,200.00`, Disc `₹110.00`, Taxable `₹2,090.00`, Goods IGST `₹376.20`, Freight `₹100.00` + IGST `₹18.00`, Pre-RO `₹2,584.20`, RO `-₹0.20`, **Invoice Gross = Net Payable AP = `₹2,584.00`** (`25,840,000`), **Inventory Cost = `₹2,190.00`**, **FIFO Unit Cost = `₹109.50`** (`1,095,000`).
-- **Expected Journal (`Dr = Cr = ₹2,584.20`):** `Dr Inventory 2,190.00`, `Dr Input IGST 394.20` / `Cr AP (Beta) 2,584.00`, `Cr Round-Off Income 0.20`.
-
-### 2.2 `TST-PUR-01B` — Inter-State Purchase with Expensed Freight
-- **Inputs:** Identical to `TST-PUR-01`, except Freight `cost_treatment = 'Expense'`.
-- **Expected:** **Inventory Cost = `₹2,090.00`**, **FIFO Unit Cost = `₹104.50`** (`1,045,000`), **Freight-In Expense = `₹100.00`**.
-- **Expected Journal (`Dr = Cr = ₹2,584.20`):** `Dr Inventory 2,090.00`, `Dr Freight-In Expense 100.00`, `Dr Input IGST 394.20` / `Cr AP (Beta) 2,584.00`, `Cr Round-Off Income 0.20`.
-
-### 2.3 `TST-SAL-01` — Intra-State Sale with Discount, Cess & Round-Off
-- **Inputs:** Qty `15`, Unit Price `₹150.00` Excl, Discount `10%`, Intra-State GST `18%` (`9% CGST + 9% SGST`), Additional Cess `₹2.00/unit`, RO `+₹0.50`.
-- **Expected:** Gross `₹2,250.00`, Disc `₹225.00`, Taxable `₹2,025.00`, CGST `₹182.25`, SGST `₹182.25`, Cess `₹30.00`, Pre-RO `₹2,419.50`, RO `+₹0.50`, **Invoice Gross = Net AR = `₹2,420.00`** (`24,200,000`).
-- **Expected Revenue/Tax Journal (`Dr = Cr = ₹2,420.00`):** `Dr AR (Alpha) 2,420.00` / `Cr Sales 2,025.00`, `Cr Output CGST 182.25`, `Cr Output SGST 182.25`, `Cr Output Cess 30.00`, `Cr Round-Off 0.50` (+ FIFO COGS `Dr COGS / Cr Inventory`).
-
-### 2.4 `TST-SAL-02` — Tax-Inclusive Sale Back-Calculation
-- **Inputs:** Qty `2`, Inclusive Unit Price `₹1,180.00`, GST `18%`, Discount `10%` of exclusive taxable base.
-- **Expected:** Inclusive Gross `₹2,360.00`, Exclusive Base `₹2,000.00`, Disc `₹200.00`, Net Taxable `₹1,800.00`, GST `₹324.00`, **Final Invoice = `₹2,124.00`** (`21,240,000`).
-
-### 2.5 `TST-RET-01` — Intra-State Sales Return (Credit Note)
-- **Inputs:** Qty `3`, Unit Price `₹150.00`, Discount `10%` (`₹45.00`), Taxable `₹405.00`, GST `18%` (`₹36.45 CGST + ₹36.45 SGST`), Cess `₹2/unit` (`₹6.00`), RO `+₹0.10`.
-- **Expected Final Credit Note:** **`₹484.00`** (`4,840,000`).
-
-### 2.6 `TST-RET-02` — Inter-State Purchase Return (Debit Note)
-- **Inputs:** Qty `2`, Unit Price `₹110.00`, Discount `5%` (`₹11.00`), Taxable `₹209.00`, IGST `18%` (`₹37.62`), RO `+₹0.38`.
-- **Expected Final Debit Note:** **`₹247.00`** (`2,470,000`).
-
-### 2.7 `TST-BAL-01` & `TST-BAL-01B` — Party Balances & Advance Separation
-- **`TST-BAL-01`:**
-  - Alpha (Customer): `+2,420.00` (Sale) `- 1,000.00` (Cash Receipt) `- 20.00` (Discount) `- 484.00` (Sales Return) = **`₹916.00` Debit (Receivable)** (`+9,160,000`).
-  - Beta (Supplier): `-2,584.00` (Purchase) `+ 1,584.00` (Payment-Out) `+ 247.00` (Purchase Return) = **`₹753.00` Credit (Payable)** (`-7,530,000`).
-- **`TST-BAL-01B` (Separate Advance Dataset):** Alpha receives `₹2,000.00` cash + `₹20.00` discount against `₹2,420.00` sale + `₹484.00` return → Closing Balance = **`₹84.00` Credit Advance** (`-840,000`).
-
-### 2.8 `TST-STK-01` — Explicit FIFO Layer Trace & Sales Return Restoration
-- **Preconditions:** Lot #1 Opening `10 @ ₹600.00` (`₹6,000.00`); Lot #2 Purchase (`TST-PUR-01B`) `20 @ ₹104.50` (`₹2,090.00`).
-- **Movements:**
-  1. Sale `15` units → consumes `10 @ ₹600` (`alloc#1`) + `5 @ ₹104.50` (`alloc#2`); COGS = **`₹6,522.50`**; Lot #1 `rem=0`, Lot #2 `rem=15`.
-  2. Linked Sales Return `3` units → deterministic `lot_allocation_id DESC` restores `3 @ ₹104.50` (`₹313.50`) to Lot #2 (`reference_allocation_id = alloc#2`); Lot #2 `rem=18`.
-  3. Linked Purchase Return `2` units from Lot #2 → deducts `2 @ ₹104.50` (`₹209.00`); Lot #2 `rem=16`.
-  4. Stock Adjustment `-1` unit from Lot #2 → deducts `1 @ ₹104.50` (`₹104.50`); Lot #2 `rem=15`.
-- **Final Assertions:** Closing Qty = `15.0000`, Closing Valuation = **`₹1,567.50`** (`15,675,000`), and all `5` `stock_lot_allocations` rows explicitly verified.
+### 2.2 Accounting Extension Fixtures (`Designed` — Pending M2/M4 Execution)
+- **`TST-PAYOUT-WO-01` (Payment-Out with Write-Off — Patch 1A):** Against AP `₹1,000.00`: Cash `₹975.00`, Discount `₹20.00`, Write-Off `₹5.00` → `Dr AP 1,000.00 == Cr Bank 975.00 + Cr Settlement Discount Received 20.00 + Cr Write-Off / Round-Off Gain 5.00`; voucher `Paid` (`balance = 0`).
+- **`TST-RCM-PUR-01` (RCM Purchase — Eligible ITC):** Taxable `₹5,000`, RCM IGST 18% `₹900`, `is_reverse_charge = 1`, `EligibleInputs` → `grand_total = ₹5,900`, **`net_party_amount = ₹5,000`**. JE: `Dr Inventory 5,000 + Dr Input IGST (RCM) 900 == Cr AP 5,000 + Cr Output RCM IGST Liability 900`. Payment of `₹5,000` marks voucher `Paid`.
+- **`TST-RCM-PUR-02` (RCM Purchase — Ineligible Sec 17(5)):** Same inputs, `Ineligible17_5` → `Dr Inventory/Expense 5,900 == Cr AP 5,000 + Cr Output RCM IGST Liability 900`; `net_party_amount = ₹5,000`.
 
 ---
 
-## 3. New Phase 7.5.1 Fixtures — TDS, TCS, RCM, Net AR/AP, Write-Off & Partial FIFO Returns
+## 3. `DB-01` — Registry Identity & Path Containment Fixtures
 
-> **Honest Verification Status:** Fixtures `3.1`–`3.6` below are **DESIGNED (Algebraically Verified on Paper) — NOT YET EXECUTED** in Python, SQLite, or xUnit. They MUST be implemented and verified in `LedgerDesk.Calculations.Tests` and `LedgerDesk.Integration.Tests` during Milestones 2 and 4.
-
-### 3.1 `TST-TDS-SAL-01` — Sales Invoice with Customer-Deducted TDS & Net AR Settlement (`PO-3`, Patch 1B)
-- **Inputs:** Taxable `₹10,000.00`, Intra-State GST `18%` (`9% CGST = ₹900.00`, `9% SGST = ₹900.00`), Effective-dated TDS `2%` on `PreTaxTaxableValue` (`₹200.00`), Round-Off `₹0.00`.
-- **Expected Totals:**
-  - `grand_total_money_scaled` (Statutory Invoice Gross) = **`₹11,800.00`** (`118,000,000`)
-  - `tds_money_scaled` = **`₹200.00`** (`2,000,000`)
-  - `net_party_amount_money_scaled` (Collectible AR) = **`₹11,600.00`** (`116,000,000`)
-- **Expected Balanced Journal (`Dr = Cr = ₹11,800.00`):**
-  - `Dr Accounts Receivable (Customer)`: `₹11,600.00`
-  - `Dr TDS Receivable`: `₹200.00`
-  - `Cr Sales Revenue`: `₹10,000.00`, `Cr Output CGST`: `₹900.00`, `Cr Output SGST`: `₹900.00`
-- **Settlement Assertion:** Receipt of `₹11,600.00` allocated to this voucher transitions `cached_balance_money_scaled = 0` and `cached_payment_status = 'Paid'` (verifying `₹200.00` TDS does NOT remain as a ghost unpaid balance).
-
-### 3.2 `TST-TCS-SAL-01` — Sales Invoice with TCS on Post-GST Total (`PO-3`, Patch 1B)
-- **Inputs:** Taxable `₹10,000.00`, IGST `18%` (`₹1,800.00`), Post-GST `₹11,800.00`, Effective-dated TCS `0.1%` on `PostTaxInvoiceTotal` (`₹11.80`), Round-Off `₹0.00`.
-- **Expected Totals:** `grand_total_money_scaled = net_party_amount_money_scaled = ₹11,811.80` (`118,118,000`); `tcs_money_scaled = ₹11.80` (`118,000`).
-- **Expected Balanced Journal (`Dr = Cr = ₹11,811.80`):** `Dr AR 11,811.80` / `Cr Sales 10,000.00`, `Cr Output IGST 1,800.00`, `Cr TCS Payable 11.80`.
-
-### 3.3 `TST-RCM-PUR-01` — Reverse Charge Purchase (Eligible ITC) & Net AP Settlement (Patch 1C)
-- **Inputs:** Goods Taxable `₹5,000.00`, `is_reverse_charge = 1`, Inter-State IGST `18%` (`₹900.00`), `itc_eligibility = 'EligibleInputs'`, TDS `₹0.00`, Round-Off `₹0.00`.
-- **Expected Totals:**
-  - `grand_total_money_scaled` = `₹5,900.00` (`59,000,000`)
-  - **`net_party_amount_money_scaled` (Supplier Payable AP) = `₹5,000.00`** (`50,000,000`)
-- **Expected Balanced Journal (`Dr = Cr = ₹5,900.00`):**
-  - `Dr Inventory Asset`: `₹5,000.00`, `Dr Input IGST (RCM)`: `₹900.00`
-  - `Cr Accounts Payable (Supplier)`: `₹5,000.00`, `Cr Output RCM IGST Liability`: `₹900.00`
-- **Settlement Assertion:** Payment-Out of `₹5,000.00` settles `cached_balance_money_scaled = 0` and `cached_payment_status = 'Paid'`.
-
-### 3.4 `TST-RCM-PUR-02` — Reverse Charge Purchase (Ineligible Sec 17(5) ITC, Patch 1C)
-- **Inputs:** Same as `TST-RCM-PUR-01`, except `itc_eligibility = 'Ineligible17_5'`.
-- **Expected Balanced Journal (`Dr = Cr = ₹5,900.00`):**
-  - `Dr Inventory / Expense Asset (capitalized RCM GST)`: `₹5,900.00`
-  - `Cr Accounts Payable (Supplier)`: `₹5,000.00`, `Cr Output RCM IGST Liability`: `₹900.00`
-- **Settlement Assertion:** `net_party_amount_money_scaled = ₹5,000.00`.
-
-### 3.5 `TST-PAYOUT-WO-01` — Payment-Out with Settlement Discount & Write-Off (Patch 1A, `AUD-ACCT-02`)
-- **Inputs:** Open AP balance `₹1,000.00`; Payment-Out via BankTransfer: `amount = ₹975.00`, `discount = ₹20.00`, `write_off = ₹5.00`.
-- **Expected Balanced Journal (`Dr = Cr = ₹1,000.00`):**
-  - `Dr Accounts Payable (Supplier)`: `₹1,000.00`
-  - `Cr Bank Account`: `₹975.00`, `Cr Settlement Discount Received`: `₹20.00`, **`Cr Write-Off / Round-Off Gain`: `₹5.00`**
-- **Settlement Assertion:** Voucher balance `₹0.00`, `cached_payment_status = 'Paid'`, exact `0`-tick JE balance.
-
-### 3.6 `TST-STK-RET-02` — Multi-Layer Partial Sales Return & Strict Purchase Return Rejection (Patches 2A & 2B)
-- **Part A (Multi-Layer Partial Sales Return — Patch 2A):** Starting from `TST-STK-01` after Sale of `15` units (`alloc#1`: `10 @ ₹600` Lot 1; `alloc#2`: `5 @ ₹104.50` Lot 2), a partial Sales Return of **`7` units** restores strictly in `lot_allocation_id DESC` order:
-  - `5 @ ₹104.50 = ₹522.50` restored to Lot 2 (`reference_allocation_id = alloc#2`)
-  - `2 @ ₹600.00 = ₹1,200.00` restored to Lot 1 (`reference_allocation_id = alloc#1`)
-  - Total COGS Reversed = **`₹1,722.50`**; Lot 1 `rem = 2`, Lot 2 `rem = 20`.
-- **Part B (Strict Purchase Return Rejection — Patch 2B):** When Lot 2 has `remaining_quantity_scaled = 15.0000`, a linked Purchase Return requesting `18.0000` units against Lot 2 MUST be rejected with `InsufficientOriginalLotException` (zero partial mutation).
+| Fixture ID | Scenario | Initial DB State | Operation | Expected Result | DB Integrity / OS Behavior | Spec Ref | Current Status |
+|---|---|---|---|---|---|---|---|
+| **`TST-DB01-01`** | Valid canonical UUID v4 & derived path | Empty `registry.db` | Insert `company_id = '550e8400-e29b-41d4-a716-446655440000'`, `database_path = 'Companies/550e8400-e29b-41d4-a716-446655440000/company.db'` | Succeeds; canonical path resolves inside `<WorkspaceRoot>\Companies\` | `CHECK` passes; `PRAGMA integrity_check = ok` | `DB-REG-7.5.2`, `BKP-SPEC-7.5.2 §2` | **Passed (SQLite `:memory:`)**; `Designed` for OS guard |
+| **`TST-DB01-02`** | Invalid company IDs (`a/../../evil`, uppercase UUID, non-v4 UUID, wrong variant, bad hex `g`, trailing space, `*` wildcard) | Empty `registry.db` | Insert each malformed ID into `companies.company_id` and `workspace_operations_log.target_company_id` | All rejected | SQLite `CHECK constraint failed` (per-char 36-char `GLOB`) | `DB-REG-7.5.2` | **Passed (SQLite `:memory:`, 8/8 rejected)** |
+| **`TST-DB01-03`** | Untrusted/mismatched/traversal DB paths (`..`, `C:\`, `\\server\`, interior `\`, leading `/`, nested subdir, `?x=1`, mismatched `company_id`) | Valid company `cid1` exists | Insert or update `companies` with any non-derived path or mutate `company_id`/`database_path` | All rejected | SQLite `CHECK` (insert) & `COMPANY_IDENTITY_IMMUTABLE` (update) | `DB-REG-7.5.2`, `BKP-SPEC-7.5.2 §2` | **Passed (SQLite `:memory:`, 8/8 + mutation rejected)** |
+| **`TST-DB01-04`** | OS NTFS junction/reparse-point & cross-volume staging escape | Workspace on `C:\Data\LedgerDesk\`; NTFS junction at `Companies\<id>` pointing to `C:\Outside` | Attempt open, backup, or restore via `WorkspacePathGuard` | Rejected before opening SQLite or moving files | App throws `UnsafeWorkspacePathException`; zero I/O outside workspace | `BKP-SPEC-7.5.2 §2.3`, `ARCH-SPEC-7.5.2 §5.2` | **`Designed`** (Requires Windows M3 integration test) |
 
 ---
 
-## 4. Mandatory Automated Test Catalog (v1.0)
+## 4. `DB-02` — Stock Lot & FIFO Protection Fixtures
 
-| Test ID | Project | Scenario | Status |
-|---|---|---|---|
-| `ARCH-TEST-01..05` | `Desktop.Tests` | Layer dependency isolation, ViewModel DB isolation, zero `float`/`double` money | Pending M1 |
-| `DB-001`–`003` | `Integration.Tests` | Invalid FK rejection, multi-table rollback, modified migration checksum rejection | Pending M3 |
-| `DB-IMM-01..06` | `Integration.Tests` | Full SQLite trigger verification: `Draft`-only inserts, `BEFORE UPDATE` immutability on `vouchers`/`voucher_charges`/`voucher_tax_breakups`/`payments`/`payment_allocations`/`bank_transfers`/`stock_adjustments`/`stock_adjustment_lines`/`stock_movements`/`stock_lot_allocations`, valid calendar-date `CHECK`, `registry.db` path guard | Pending M3 |
-| `JRN-001`–`004` | `Integration.Tests` | Unbalanced JE rejection, duplicate `(source_type, source_id, posting_action)` rejection even with different `posting_key`, posted JE mutation/delete rejection, locked FY JE rejection | Pending M3/M4 |
-| `PAY-001`–`003` | `Integration.Tests` | 1 receipt → 2 invoices; 2 receipts → 1 invoice; overpayment preserved as unallocated advance | Pending M4 |
-| `PAY-004` | *Deferred to v2* | Cheque bounce lifecycle — **DEFERRED to v2 per `ADR-001 PO-1`** | **Deferred (v2)** |
-| `STK-001`–`004` | `Calculations` + `Integration` | FIFO multi-layer consumption, deterministic Sales Return restoration (`TST-STK-01`, `TST-STK-RET-02`), strict Purchase Return rejection, backdated stock rejection (`BackdatedStockConflictException`) | Pending M2/M4 |
-| `TAX-001`–`002` | `Calculations` + `Integration` | Effective-dated GST rate preservation; FY boundary (`2026-03-31` → `2026-04-01`) TDS/TCS rule selection (`PO-3`) | Pending M2/M4 |
-| `FY-001`–`002` | `Integration.Tests` | Locked FY write rejection across ALL operational tables & updates; overlapping FY rejection | Pending M3 |
-| `BKP-001`–`002` | `Integration.Tests` | Valid `.abak` backup & restore; corrupt archive rejection | Pending M3 |
-| `BKP-FI-01`–`07` | `Integration.Tests` | Crash-recoverable restore fault injection at `Staged`, `LiveBackedUp`, `TargetReplaced`, `RegistryCommitted`, locked `-wal`, new/deleted `company_id`, zip-slip/future schema | Pending M3 |
-| `CMP-001` | `Integration.Tests` | Multi-company isolation (Company A vs. Company B — zero data or pool leakage) | Pending M3 |
-| `RPT-001`–`002` | `Integration.Tests` | Trial Balance (`Dr == Cr`, `0` ticks); Balance Sheet (`Assets == Liabilities + Equity + Net Profit`, `0` ticks) | Pending M4/M5 |
+| Fixture ID | Scenario | Initial DB State | Operation | Expected Result | Ledger / DB Integrity Behavior | Spec Ref | Current Status |
+|---|---|---|---|---|---|---|---|
+| **`TST-DB02-01`** | Attempted modification of lot `unit_cost_money_scaled`, `original_quantity_scaled`, `source_movement_id`, `item_id`, or `received_at` | Active Lot #2 (`20 @ ₹104.50`) | `UPDATE stock_lots SET unit_cost_money_scaled = 1` (and each immutable field) | Rejected; lot unchanged | Trigger aborts: `STOCK_LOT_IMMUTABLE` | `DB-CMP-7.5.2`, `ACCT-FIFO-SPEC-7.5.2 §4.2` | **Passed (SQLite `:memory:`)** |
+| **`TST-DB02-02`** | Invalid lot insertion (pre-depleted `remaining < original`, mismatched cost vs. source movement, or outbound movement) | Opening movement `10 @ ₹600` | Insert `stock_lots` with `remaining = 5` or `unit_cost = 500` | Rejected | Trigger aborts: `STOCK_LOT_INIT_MISMATCH` / `STOCK_LOT_INVALID_SOURCE` | `DB-CMP-7.5.2` | **Passed (SQLite `:memory:`)** |
+| **`TST-DB02-03`** | Unauthorized direct `UPDATE stock_lots SET remaining_quantity_scaled = ...` without allocation | Lot #2 (`orig=20, rem=20`, 0 allocations) | Direct `UPDATE stock_lots SET remaining_quantity_scaled = 15` | Rejected | Trigger aborts: `STOCK_LOT_ALLOCATION_MISMATCH` | `DB-CMP-7.5.2` | **Passed (SQLite `:memory:`)** |
+| **`TST-DB02-04`** | Valid FIFO consumption across 2 lots & exact reconciliation | Lot #1 (`10 @ ₹600`), Lot #2 (`20 @ ₹104.50`) | Sale of `15` units → insert `Consumption` (`10` Lot 1, `5` Lot 2) then update `remaining` (`0`, `15`) | Succeeds; COGS = `₹6,522.50` (`Dr COGS / Cr Inventory`) | Algebraic sum matches exact `remaining_quantity_scaled` | `ACCT-FIFO-SPEC-7.5.2 §4.3` | **Passed (SQLite `:memory:`)**; `Designed` for GL+xUnit |
+| **`TST-DB02-05`** | Over-consumption exceeding lot remaining | Lot #1 (`rem = 10`) | Insert `Consumption` of `11` units on Lot #1 | Rejected; zero mutation | Trigger aborts: `STOCK_OVER_CONSUMPTION` | `DB-CMP-7.5.2` | **Passed (SQLite `:memory:`)** |
+| **`TST-DB02-06`** | Multi-layer partial Sales Return (`lot_allocation_id DESC`) | After `TST-DB02-04` (`alloc#1: 10@600`, `alloc#2: 5@104.50`) | Linked Sales Return of `7` units | Restores `5@104.50` (`alloc#2`) + `2@600` (`alloc#1`) = **`₹1,722.50`** (`Dr Inventory / Cr COGS`) | Lot 1 `rem=2`, Lot 2 `rem=20`; `SalesReturnRestore` rows linked via `reference_allocation_id` | `ACCT-FIFO-SPEC-7.5.2 §4.4` | **`Designed`** (App ordering + GL in M2/M4) |
+| **`TST-DB02-07`** | Repeated & reversed Sales Returns + over-return cap | After `TST-DB02-04` (`alloc#2: 5@104.50`) | Return `3` (`SalesReturnRestore`), reverse that return (`ReversalConsume` `-3`), return full `5`, then attempt extra `1` | First 3 steps succeed; extra `1` rejected | `STOCK_OVER_RESTORATION` / `STOCK_RETURN_EXCEEDS_CONSUMED`; net remaining exact | `DB-CMP-7.5.2`, `ACCT-FIFO-SPEC-7.5.2 §4.4` | **Passed (SQLite `:memory:`)** |
+| **`TST-DB02-08`** | Purchase Return exceeding original lot remaining | Lot #2 (`rem = 18`) | Attempt `PurchaseReturnReverse` of `19` units | Rejected | Trigger aborts: `STOCK_OVER_CONSUMPTION`; app throws `InsufficientOriginalLotException` | `DB-CMP-7.5.2`, `ACCT-FIFO-SPEC-7.5.2 §4.5` | **Passed (SQLite `:memory:`)** |
+| **`TST-DB02-09`** | Cross-FY carryover lot consumption from prior Locked FY | Lot #2 created in `FY 2025-26` (now `Locked`); `FY 2026-27` is `Open` | Sale in `FY 2026-27` consumes `2` units from Lot #2 | Succeeds cleanly (new movement/allocation is in `Open` FY) | Lot #2 `rem` decrements cleanly; locked FY remains untouched | `ACCT-FIFO-SPEC-7.5.2 §4.2 #5` | **Passed (SQLite `:memory:`)** |
 
 ---
 
-## 5. Summary of Incomplete / Unverified Test Items
+## 5. `DB-03` & Backup/Restore Fault-Injection Fixtures (`TST-DB03-*`, `BKP-FI-01`–`12`)
 
-1. **Zero xUnit tests exist yet** (documentation-only phase; all executable tests begin in M1–M4).
-2. **Phase 7.5.1 SQLite DDL (`registry-schema.sql`, `company-schema.sql`) has NOT yet been executed against SQLite** — `DB-IMM-01..06` and `BKP-FI-01..07` are mandatory M3 verification gates.
-3. **New fixtures `3.1`–`3.6`** (`TST-TDS-SAL-01`, `TST-TCS-SAL-01`, `TST-RCM-PUR-01`, `TST-RCM-PUR-02`, `TST-PAYOUT-WO-01`, `TST-STK-RET-02`) are algebraically verified on paper only and require automated execution in M2 and M4.
-4. **GSTN Offline Tool GSTR-1 JSON validation tests** require official current GSTN schema verification prior to M6b client release.
+| Fixture ID | Scenario | Initial State | Operation | Expected Result & DB Behavior | Spec Ref | Current Status |
+|---|---|---|---|---|---|---|
+| **`BKP-FI-01`** | Crash after `Staged` | Live company DB + `Staged` journal row | Restart app (`WorkspaceRecoveryService`) | Deletes `.staging/<op_uuid>/`, marks `RolledBack`; live DB intact | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
+| **`BKP-FI-02`** | Crash after `LiveBackedUp` | Target dir empty; `.pre-restore` holds live DB | Restart app | Enters `RollbackInProgress`, restores `.pre-restore` → target, verifies integrity, marks `RolledBack` | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
+| **`BKP-FI-03`** | Crash after `TargetReplaced` (before `RegistryCommitted`) | New DB in target; old `registry.db` | Restart app | Rolls back target from `.pre-restore`, marks `RolledBack`; registry & DB agree | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
+| **`BKP-FI-04`** | Crash after `RegistryCommitted` (before cleanup) | Restored DB in target + `RegistryCommitted` in `registry.db` | Restart app | Rolls forward: verifies integrity, deletes `.pre-restore`/`.staging`, marks `Completed` | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
+| **`BKP-FI-05`** | Locked handle on live `company.db-wal` during `Quiesced` | External file lock on `-wal` | Attempt restore | Aborts cleanly (`Quiesced -> Failed`) before moving `company.db` | `BKP-SPEC-7.5.2 §4.2` | **`Designed`** (M3) |
+| **`BKP-FI-06`** | Restore deleted/new `company_id` not in `registry.db` | `companies` lacks `cid2` | Restore `.abak` for `cid2` | `Staged` inserts `company_id = NULL`, `target_company_id = cid2`; `RegistryCommitted` inserts `companies` & binds `company_id` | `DB-REG-7.5.2`, `BKP-SPEC-7.5.2 §4.2` | **Passed (SQLite `:memory:` SQL flow)**; `Designed` for FS M3 |
+| **`BKP-FI-07`** | Corrupt SHA-256, Zip-Slip entry, or future `schemaVersion` | Valid live company | Attempt restore | Rejected in `Staged` before quiescing or touching live files | `BKP-SPEC-7.5.2 §2.3, §4.2` | **`Designed`** (M3) |
+| **`BKP-FI-08`** | Crash *during* `RollbackInProgress` + second restart | `RollbackInProgress` row in `registry.db` | Second startup retry | Idempotently completes rollback from `.pre-restore`, marks `RolledBack` | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
+| **`BKP-FI-09`** | Cleanup deletion fails after `RegistryCommitted` (locked `.pre-restore`) | `RegistryCommitted` + locked temp file | Startup cleanup attempt, then unlock & restart | Stays `RegistryCommitted` (`details_json` retry logged, live DB intact); next restart → `Completed` | `BKP-SPEC-7.5.2 §4.3` | **Passed (SQLite `:memory:` state transition)**; `Designed` for FS M3 |
+| **`BKP-FI-10`** | Registry vs. Company DB disagreement (`RegistryCommitted` with corrupt/missing target DB, or manifest mismatch) | `RegistryCommitted` + corrupted target DB + valid `.pre-restore` | Startup recovery | Preserves `.pre-restore` (NEVER deletes only recoverable copy); marks `ManualRecoveryRequired` | `BKP-SPEC-7.5.2 §4.3` | **`Designed`** (M3) |
+| **`BKP-FI-11`** | Duplicate concurrent active restore/backup on same `target_company_id` | Active `Staged` op for `cid2` | Insert second active op for `cid2` | Rejected by `uq_workspace_ops_single_active_per_company` (`UNIQUE`) | `DB-REG-7.5.2` | **Passed (SQLite `:memory:`)** |
+| **`BKP-FI-12`** | Invalid/skipped state transitions, post-commit rollback, or mutating immutable journal fields | `Restore` op at `Staged`, `LiveBackedUp`, `RegistryCommitted`, `Completed` | Try `Staged->Completed`, `LiveBackedUp->RegistryCommitted`, `RegistryCommitted->RolledBack`, `Completed->Failed`, edit `archive_sha256`, `DELETE` | Every unauthorized transition/mutation/delete rejected by triggers | `DB-REG-7.5.2` | **Passed (SQLite `:memory:`)** |
 
+---
+
+## 6. `TAX-01` & `TAX-02` — Statutory Event-Date & Structured Withholding Fixtures
+
+| Fixture ID | Scenario | Initial State | Operation | Expected Result & Ledger Impact | DB Integrity Behavior | Spec Ref | Current Status |
+|---|---|---|---|---|---|---|---|
+| **`TST-TDS-SAL-01`** | Sales invoice with customer TDS + Net AR settlement | Valid PAN customer; taxable `₹10,000`, GST 18% (`₹1,800`), TDS 2% (`₹200`) | Post Sale + receive `₹11,600` | `grand_total = ₹11,800`, **`net_party_amount = ₹11,600`**. JE: `Dr AR 11,600 + Dr TDS Recv 200 == Cr Sales 10,000 + Cr CGST 900 + Cr SGST 900`. Receipt of `₹11,600` marks `Paid` (`balance = 0`). | `withholding_events` Posted; `cached_balance = 0` | `TAX-SPEC-7.5.2 §4`, `NUM-SPEC-7.5.2 §5` | **`Designed`** (M2/M4) |
+| **`TST-TDS-ADV-01`** | Advance payment (`2026-03-30`) followed by invoice credit (`2026-04-05`) across regime boundary | Active `IT_ACT_1961` rule (`<= 2026-03-31`) & `IT_ACT_2025` rule (`>= 2026-04-01`) | (1) Pay `₹40,000` gross advance on `2026-03-30`; (2) Credit invoice `₹1,00,000` taxable + `₹18,000` GST on `2026-04-05` & link advance | (1) Advance triggers `IT_ACT_1961` on `withholding_recognition_date = 2026-03-30` (`WholeAdvancePayment`, `deposit_due_date = 2026-04-30` per Rule 30 March). (2) Invoice triggers `IT_ACT_2025` on `2026-04-05` **only on incremental base `₹60,000`** (`already_withheld_base = ₹40,000`); zero duplicate TDS! | Two distinct `withholding_events` (one `AdvancePayment`, one `VoucherCredit`), each verified against regime effective dates | `TAX-SPEC-7.5.2 §4.2` | **`Designed`** (M2/M4; subject to `UQ-TAX-01` CA review) |
+| **`TST-TDS-CR-PART-01`** | Invoice credited first, followed by 2 partial payments | Open supplier invoice credited `2026-05-10` with TDS recognized in full | Pay `₹50,000` on `2026-05-20`, pay balance on `2026-06-05` | Full TDS recognized ONCE on `2026-05-10` (`deposit_due_date = 2026-06-07`); both partial payments recognize **`₹0` additional TDS** | `uq_wht_event_voucher_recognition` blocks duplicate recognition | `TAX-SPEC-7.5.2 §4.2 #3` | **`Designed`** (M4) |
+| **`TST-TDS-CUTOVER-01`** | March invoice (`doc = 2026-03-28`) credited in April (`2026-04-02`) | `IT_ACT_1961` (`to 2026-03-31`) & `IT_ACT_2025` (`from 2026-04-01`) rules | Create `withholding_events` with `document_date = 2026-03-28`, `withholding_recognition_date = 2026-04-02` | Attempting `IT_ACT_1961` rule **rejected** (`WHT_RULE_EFFECTIVE_DATE_MISMATCH`); `IT_ACT_2025` rule accepted (`deposit_due_date = 2026-05-07`) | Enforced at DB level by `trg_wht_events_insert_guard` | `DB-CMP-7.5.2`, `TAX-SPEC-7.5.2 §4.2 #5` | **Passed (SQLite `:memory:`)**; `Designed` for C# service (`UQ-TAX-03` CA check) |
+| **`TST-TDS-PAN-01`** | Payee with `pan_status = 'Missing'` or `'Inoperative'` | Valid-PAN rule (2%) & `PanMissingOrInoperative` rule (20%) | Post contractor voucher for vendor with `pan_status = 'Missing'` | Selects `PanMissingOrInoperative` rule (20%), snapshots `pan_condition_snapshot = 'PanMissingOrInoperative'` | Structured rule resolution; no free-text parsing | `TAX-SPEC-7.5.2 §5` | **`Designed`** (M2/M4; `UQ-TAX-04` CA check) |
+| **`TST-TDS-THRESH-01`** | Single-transaction vs. Annual Aggregate FY threshold crossing | `single = ₹30,000`, `aggregate = ₹1,00,000` (`FinancialYear`) | Post 4 invoices of `₹28,000` each in same FY (`₹28k`, `₹56k`, `₹84k`, `₹1,12k`) | First 3 invoices: `₹0` TDS; 4th invoice crosses `₹1,00,000` FY aggregate → triggers TDS per rule's `calculation_base` | Verified against `withholding_events` FY aggregation index | `TAX-SPEC-7.5.2 §5` | **`Designed`** (M2/M4) |
+| **`TST-TCS-HIST-206C1H`** | Historical `206C(1H)` (`ReceiptOnly`, `effective_to = 2025-03-31`) disabled from `2025-04-01` | Rule `effective_to = '2025-03-31'` | Receipt `₹11,800` on `2025-02-15` vs. receipt on `2025-04-05` | `2025-02-15` recognizes `₹11.80` TCS (`ReceiptOnly`); `2025-04-05` rejects applying `206C(1H)` per Finance Act 2025 omission | `WHT_RULE_EFFECTIVE_DATE_MISMATCH` blocks post-`2025-03-31` use | `TAX-SPEC-7.5.2 §4.3` | **`Designed`** (M2/M4) |
+| **`TST-TCS-394-01`** | Active TCS trigger distinction (`DebitOrReceiptEarlier` vs. `ReceiptOnly`) under `IT_ACT_2025` Sec `394(1)` | (A) Scrap rule (`DebitOrReceiptEarlier`); (B) Motor vehicle rule (`ReceiptOnly`) | Raise invoice on `2026-04-10`; receive 50% on `2026-04-15` & 50% on `2026-05-05` | (A) Scrap recognizes 100% TCS on invoice debit `2026-04-10` (due `2026-05-07`); receipts add `₹0`. (B) Motor vehicle recognizes `₹0` on invoice, 50% TCS on `2026-04-15` (due `2026-05-07`) and 50% on `2026-05-05` (due `2026-06-07`). | Enforced by rule `trigger_event_type` + `withholding_events` | `TAX-SPEC-7.5.2 §4.3` | **`Designed`** (M2/M4) |
+| **`TST-WHT-HIST-IMM`** | Historical rule immutability once referenced by posted event | Posted `withholding_events` referencing `r2025` | Attempt `UPDATE withholding_tax_rules SET rate_percentage_scaled = 50000` vs. closing `effective_to = '2027-03-31'` | Rate edit **rejected** (`WHT_RULE_IMMUTABLE`); closing `effective_to` + `is_active = 0` **allowed**; posted event retains exact original snapshot | Enforced by `trg_wht_rules_immutable_if_referenced_update` & `trg_wht_events_update_guard` | `DB-CMP-7.5.2`, `TAX-SPEC-7.5.2 §5` | **Passed (SQLite `:memory:`)** |
+
+---
+
+## 7. Deferred & Standard Catalog Items
+
+- **`PAY-004` (Cheque bounce lifecycle):** **DEFERRED TO v2** per [ADR-001 `PO-1`](../decisions/ADR-001-v1-scope-and-po-decisions.md).
+- **`ARCH-TEST-01..05`**, **`DB-001..003`**, **`JRN-001..004`**, **`PAY-001..003`**, **`STK-001..004`**, **`TAX-001..002`**, **`FY-001..002`**, **`CMP-001`**, **`RPT-001..002`:** All remain mandatory automated xUnit verification gates across Milestones 1–4 (`Designed` until implemented in Phase 8).

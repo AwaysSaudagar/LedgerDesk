@@ -1,9 +1,9 @@
-# LedgerDesk — Numeric, Scaling, Rounding & Settlement Specification (Phase 7.5.1 Baseline)
+# LedgerDesk — Numeric, Scaling, Rounding & Settlement Specification (Phase 7.5.2 Baseline)
 
-**Document ID:** `NUM-SPEC-7.5.1`  
+**Document ID:** `NUM-SPEC-7.5.2`  
 **Gate Coverage:** `G2` (Numeric Model)  
-**Status:** Authoritative Phase 7.5.1 Specification Baseline  
-**Related Documents:** [accounting-and-fifo-spec.md](./accounting-and-fifo-spec.md), [company-schema.sql](../database/company-schema.sql), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md)
+**Status:** Authoritative Phase 7.5.2 Specification Baseline  
+**Related Documents:** [accounting-and-fifo-spec.md](./accounting-and-fifo-spec.md), [tax-and-statutory-spec.md](./tax-and-statutory-spec.md), [company-schema.sql](../database/company-schema.sql), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md)
 
 ---
 
@@ -90,10 +90,10 @@ A voucher has **two distinct monetary totals** whenever statutory withholding (`
 
 | Voucher Scenario | `grand_total_money_scaled` (Invoice Gross) | `net_party_amount_money_scaled` (Settlement & AR/AP Basis) |
 |---|---|---|
-| **Standard Sale (no TDS)** | `InvoiceGross` (incl. GST, Cess, Charges, TCS, Round-Off) | `InvoiceGross` |
+| **Standard Sale (no TDS)** | `InvoiceGross` (incl. GST, Cess, Charges, TCS if debit-triggered, Round-Off) | `InvoiceGross` *(for `ReceiptOnly` TCS rules, TCS is recognized on receipt, not added to invoice AR)* |
 | **Sale with Customer-Deducted TDS** | `InvoiceGross` | `InvoiceGross - tds_money_scaled` *(TDS is debited to `TDS Receivable`, not `AR`)* |
 | **Standard Purchase (Forward Charge, no TDS)** | `InvoiceGross` | `InvoiceGross` |
-| **Standard Purchase with TDS Deducted by Us** | `InvoiceGross` | `InvoiceGross - tds_money_scaled` *(TDS is credited to `TDS Payable`, not `AP`)* |
+| **Standard Purchase with TDS Deducted by Us** | `InvoiceGross` | `InvoiceGross - tds_money_scaled` *(if advance TDS was already deducted earlier on `payment_date`, only the incremental voucher TDS reduces remaining AP; see [tax-and-statutory-spec.md §4.2](./tax-and-statutory-spec.md))* |
 | **Purchase under Reverse Charge (`is_reverse_charge = 1`)** | `InvoiceGross` *(or taxable + charges + RCM GST + RO)* | `taxable_total + charges_total + round_off_money_scaled - tds_money_scaled` *(RCM GST is payable to Government via `Output RCM GST Liability`, NEVER to supplier)* |
 | **Sales Return / Purchase Return** | `ReturnGross` | Net return credit/debit reducing AR/AP (adjusted for any reversed TDS/RCM) |
 | **Cash Expense (no Party)** | `ExpenseGross` | `0` *(settled immediately at posting; no AR/AP balance)* |

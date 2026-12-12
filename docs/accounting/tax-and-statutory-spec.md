@@ -1,13 +1,13 @@
-# LedgerDesk — Clean-Room Tax & Statutory Compliance Specification (Phase 7.5.1 Baseline)
+# LedgerDesk — Clean-Room Tax & Statutory Compliance Specification (Phase 7.5.2 Baseline)
 
-**Document ID:** `TAX-SPEC-7.5.1`  
+**Document ID:** `TAX-SPEC-7.5.2`  
 **Gate Coverage:** `G6` (Tax & Statutory Logic)  
-**Status:** Authoritative Technical Design — **MANDATORY CA / GST Practitioner & Official GSTN Validator Sign-Off Required Before Client Release**  
-**Related Documents:** [numeric-and-rounding-spec.md](./numeric-and-rounding-spec.md), [accounting-and-fifo-spec.md](./accounting-and-fifo-spec.md), [company-schema.sql](../database/company-schema.sql), [ADR-001](../decisions/ADR-001-v1-scope-and-po-decisions.md)
+**Status:** Authoritative Technical Design — **MANDATORY Chartered Accountant / GST Practitioner & Official GSTN Validator Sign-Off Required Before Client Release**  
+**Related Documents:** [numeric-and-rounding-spec.md](./numeric-and-rounding-spec.md), [accounting-and-fifo-spec.md](./accounting-and-fifo-spec.md), [company-schema.sql](../database/company-schema.sql), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md), [ADR-001](../decisions/ADR-001-v1-scope-and-po-decisions.md)
 
 > [!CAUTION]
 > **NO AUTOMATIC STATUTORY COMPLIANCE CLAIM (`TAX-GATE-01`):**
-> Generating GST JSON (`GSTR-1`), Excel workbooks (`Purchase Register / ITC Reconciliation`, `GSTR-3B Working Summary`), or TDS/TCS registers does **NOT** certify legal filing compliance. Every statutory rate catalog, threshold, effective date, and export schema MUST be verified against current official CBIC/GSTN/CBDT publications and signed off by a qualified Chartered Accountant or GST Practitioner prior to production client release.
+> Generating GST JSON (`GSTR-1`), Excel workbooks (`Purchase Register / ITC Reconciliation`, `GSTR-3B Working Summary`), or TDS/TCS registers does **NOT** certify legal filing compliance. Do NOT seed production statutory tax rates without verified official sources and written Chartered Accountant / GST Practitioner sign-off prior to client release.
 
 ---
 
@@ -16,7 +16,7 @@
 ### 1.1 Place-of-Supply & Intra-State vs. Inter-State Determination
 - **Intra-State Supply (`is_inter_state = 0`):** Company `state_code == voucher.place_of_supply_code` → levies **CGST + SGST** (or UTGST where applicable) plus Cess.
 - **Inter-State Supply (`is_inter_state = 1`):** Company `state_code != voucher.place_of_supply_code` → levies **IGST** plus Cess.
-- Every `tax_rates` row enforces via DB `CHECK` that for `tax_type = 'GST'`, `cgst_percentage_scaled + sgst_percentage_scaled = tax_percentage_scaled` and `igst_percentage_scaled = tax_percentage_scaled`; for `ZeroRated`, `NilRated`, `Exempt`, and `NonGst`, all GST percentage columns must be `0`.
+- Every `tax_rates` row enforces via DB `CHECK` that for `tax_type = 'GST'`, `cgst_percentage_scaled + sgst_percentage_scaled = tax_percentage_scaled` and `igst_percentage_scaled = tax_percentage_scaled`; for `ZeroRated`, `NilRated`, `Exempt`, and `NonGst`, all GST percentage columns must equal `0`.
 
 ### 1.2 Exclusive vs. Inclusive GST Formulas (Exact `decimal` Intermediate)
 - **Tax-Exclusive Line (`is_tax_inclusive = 0`):**
@@ -28,87 +28,136 @@
   6. `LineTotal = Taxable + CGST + SGST + IGST + Cess`
 - **Tax-Inclusive Line (`is_tax_inclusive = 1`):**
   1. `ExclusiveBase = (qty × inclusive_unit_price) / (1 + total_gst_and_advalorem_cess_rate)` (excluding specific per-unit cess before back-calculation)
-  2. `Discount = Round(ExclusiveBase × discount_pct)` *(discount applied to exclusive taxable base; matches `TST-SAL-02`)*
+  2. `Discount = Round(ExclusiveBase × discount_pct)` *(matches `TST-SAL-02`)*
   3. `Taxable = Round(ExclusiveBase) - Discount`
-  4. Compute CGST/SGST/IGST/Cess on `Taxable` and sum `LineTotal = Taxable + TotalTax`.
+  4. Compute CGST/SGST/IGST/Cess on `Taxable`; `LineTotal = Taxable + TotalTax`.
 
-### 1.3 Additional Charges (`voucher_charges`)
-- Charges (e.g., Freight, Packing) carry their own `tax_rate_id`, `sac_code_snapshot`, `itc_eligibility`, and `cost_treatment` (`CapitalizeToInventory`, `Expense`, or `Revenue`).
-- Charge tax components are computed with the same intra/inter-state rules and rolled into `voucher_tax_breakups` alongside line-item taxes.
-
-### 1.4 Composition Scheme (`company_profile.gst_registration_type = 'Composition'`)
-- Composition dealers do not charge GST on outward sales invoices (`tax_type = 'NonGst'` / `0%` on outward bills). Composition turnover tax reporting is informational and requires CA verification before release.
+### 1.3 Additional Charges & Composition Scheme
+- `voucher_charges` carry their own `tax_rate_id`, `sac_code_snapshot`, `itc_eligibility`, and `cost_treatment` (`CapitalizeToInventory`, `Expense`, or `Revenue`), and roll into `voucher_tax_breakups`.
+- Composition dealers (`gst_registration_type = 'Composition'`) do not levy GST on outward sales invoices (`NonGst` / `0%`).
 
 ---
 
 ## 2. MRP-Based Deemed Tax (`TAX-RULE-02`)
 
-For specific notified goods where GST is statutorily assessed on Maximum Retail Price (MRP) rather than discounted selling price, LedgerDesk provides an explicit **item-level opt-in** (`items.tax_calculation_mode = 'MrpDeemedTax'`, persisted per line in `voucher_lines.tax_calculation_mode` and `mrp_money_scaled`):
-
-1. **Unit-Scaled MRP:** When billing in a secondary unit, scale base MRP by `unit_conversion_scaled` (`EffectiveMrp = Mrp × conversion_factor`).
-2. **Deemed Taxable Value:**
+Explicit item-level opt-in (`items.tax_calculation_mode = 'MrpDeemedTax'`, persisted per line in `voucher_lines`):
+1. Scale base MRP by `unit_conversion_scaled` for secondary units (`EffectiveMrp = Mrp × conversion_factor`).
+2. Compute deemed taxable base:
    $$\text{DeemedTaxableBase} = \frac{\text{EffectiveMrp}}{1 + \frac{r_{\text{gst}} + r_{\text{cess}}}{100}} \times \text{qty}$$
-3. **Deemed Tax Components:** Compute CGST/SGST/IGST/Cess on `DeemedTaxableBase` (irrespective of commercial line discount).
-4. **Validation Guard:** Reject any line where `commercial_line_total < deemed_tax_total` (prevents negative implied exclusive selling price) and prohibit voucher-level lump-sum discounts on vouchers containing `MrpDeemedTax` lines.
+3. Compute GST/Cess on `DeemedTaxableBase` regardless of commercial line discount.
+4. Reject any line where `commercial_line_total < deemed_tax_total` and prohibit voucher-level lump-sum discounts on vouchers containing `MrpDeemedTax` lines.
 
 ---
 
 ## 3. Purchase Reverse Charge (RCM) & ITC Eligibility (`TAX-RULE-03`)
 
-- Every purchase line and charge records `itc_eligibility` (`EligibleInputs`, `EligibleServices`, `EligibleCapitalGoods`, `Ineligible17_5`, `IneligibleOther`, or `NotApplicable`).
-- **Forward Charge Eligible ITC:** Debited to `Input CGST/SGST/IGST/Cess` (excluded from inventory/expense cost).
-- **Forward Charge Ineligible ITC (`Ineligible17_5` / `IneligibleOther`):** Capitalized into Inventory cost or expensed per `cost_treatment` (never debited to recoverable Input GST).
-- **Reverse Charge (`is_reverse_charge = 1`):**
-  - RCM GST is excluded from `vouchers.net_party_amount_money_scaled` (supplier is paid taxable + charges + round-off - TDS only).
-  - Credited to `Output RCM GST Liability`.
-  - Debited to `Input GST (RCM)` if eligible, or capitalized/expensed if `Ineligible17_5`/`IneligibleOther` (see [accounting-and-fifo-spec.md §3.2](./accounting-and-fifo-spec.md)).
+- Every purchase line and charge records `itc_eligibility` (`EligibleInputs`, `EligibleServices`, `EligibleCapitalGoods`, `Ineligible17_5`, `IneligibleOther`, `NotApplicable`).
+- Under Reverse Charge (`is_reverse_charge = 1`), RCM GST is excluded from `vouchers.net_party_amount_money_scaled` (supplier is paid taxable + charges + round-off - TDS only), credited to `Output RCM GST Liability`, and either debited to `Input GST (RCM)` (if eligible) or capitalized/expensed (if `Ineligible17_5` / `IneligibleOther`). See [accounting-and-fifo-spec.md §3.2](./accounting-and-fifo-spec.md).
 
 ---
 
-## 4. Effective-Dated Tax Rates & Withholding Tax (`TDS` / `TCS`) (`TAX-RULE-04`, `PO-3`)
+## 4. Statutory Withholding Event-Date Resolution (`TAX-01`, `PO-3`)
 
-Per [ADR-001 `PO-3`](../decisions/ADR-001-v1-scope-and-po-decisions.md), **effective-dated TDS/TCS is included in v1**, subject to mandatory CA/tax practitioner review.
+> [!IMPORTANT]
+> **NEVER Use Invoice / Voucher Date as the Universal Statutory Withholding Date.**
+> Statutory TDS and TCS obligations are triggered by distinct legal events under the Income-tax Act, 1961 (up to `2026-03-31`) and the Income-tax Act, 2025 (effective `2026-04-01`).
 
-1. **Non-Destructive Rate History:**
-   - Both `tax_rates` and `withholding_tax_rates` carry `effective_from`, `effective_to`, `source_reference`, and `is_active`.
-   - Rate changes create a **new row** with a new `effective_from` and close `effective_to` on the superseded row. Historical vouchers preserve rate snapshots (`gst_percentage_snapshot_scaled`, `tds_percentage_snapshot_scaled`, `tcs_percentage_snapshot_scaled`) and are never altered retroactively.
-2. **Withholding Rule Schema (`withholding_tax_rates`):**
-   - Stores `applicable_act` (e.g., `'Income-tax Act, 1961'` vs. `'Income-tax Act, 2025'`), `tax_kind` (`'TDS'` | `'TCS'`), `section_code`, `statutory_reference`, `nature_classification`, `effective_from`, `effective_to`, `single_threshold_money_scaled`, `aggregate_threshold_money_scaled`, `rate_percentage_scaled`, `calculation_base` (`'PreTaxTaxableValue'` | `'PostTaxInvoiceTotal'`), `eligibility_conditions_json`, `source_reference`, and `rule_version`.
-3. **Transition Across FY Boundary (`2026-03-31` → `2026-04-01`):**
-   - Vouchers dated `<= 2026-03-31` resolve rules under `Income-tax Act, 1961`; vouchers dated `>= 2026-04-01` resolve rules under `Income-tax Act, 2025`.
-   - Exact seeded rates, thresholds, and annual Finance Act amendments MUST be signed off by a qualified Chartered Accountant prior to production seeding.
+### 4.1 Mandatory Distinct Date Definitions (Persisted in `withholding_events`)
+
+| Date Field | Exact Definition | Role in LedgerDesk |
+|---|---|---|
+| **`document_date`** | Date printed on the supplier/customer invoice or credit/debit note | Reference date on commercial document; does **not** by itself override statutory event timing |
+| **`posting_date`** | Accounting date on which the journal entry is posted to the General Ledger | Controls GL period and financial statements |
+| **`statutory_credit_or_debit_date`** | Date a payable sum is credited to the payee's account (or suspense account) for TDS, OR date a receivable sum is debited to the buyer's account for debit-triggered TCS | Accounting trigger leg for `CreditOrPaymentEarlier` (TDS) and `DebitOrReceiptEarlier` (TCS) |
+| **`payment_or_receipt_date`** | Date cash/bank/UPI/card payment is disbursed (TDS) or consideration is received from buyer (TCS) | Cash trigger leg for advances, `PaymentOnly`, `ReceiptOnly`, and `Earlier` rules |
+| **`withholding_recognition_date`** | **Authoritative statutory event date** resolving: (1) applicable statutory regime (`IT_ACT_1961` vs. `IT_ACT_2025`), (2) applicable effective-dated rule & rate, (3) threshold aggregation financial year, and (4) government deposit due date | Persisted on `withholding_events` and validated against the rule's `[effective_from, effective_to]` by SQLite trigger `trg_wht_events_insert_guard` |
+| **`deposit_due_date`** | Statutory due date for depositing deducted/collected tax to the Central Government | Derived from `withholding_recognition_date` per Rule 30 (TDS) or Rule 37CA (TCS) |
+
+### 4.2 TDS Statutory Trigger Rules (`TAX-01` — TDS)
+
+1. **Standard Resident Business TDS (`CreditOrPaymentEarlier`):**
+   - Applies to contractor payments (`194C`), professional/technical fees (`194J`), rent (`194I`), commission (`194H`), purchase of goods (`194Q`), and their consolidated equivalents under **Income-tax Act, 2025 Section `393`**.
+   - **Rule:** `withholding_recognition_date = MIN(statutory_credit_date, payment_date)`. Crediting a suspense account is statutorily deemed a credit to the payee's account.
+   - **Special Triggers:** Provisions that legally trigger on payment only (e.g., Salary `192` → `392`, `PaymentOnly`) or period-end/tenancy-end (`PeriodEndOrPayment`) are driven strictly by the rule's `trigger_event_type` enum.
+2. **Advance Payments (Payment Before Invoice Credit):**
+   - When an advance payment is made before any supplier invoice is credited, `payment_date < statutory_credit_date`, so TDS is recognized **immediately on `payment_date`** (`source_event_kind = 'AdvancePayment'`).
+   - Per **CBDT Circular No. 13/2021** (and general advance-payment principles where GST cannot yet be separately identified), advance-payment TDS uses `calculation_base = 'WholeAdvancePayment'` (unless a verified proforma/invoice contract explicitly isolates GST and CA policy approves exclusion — tracked as an unresolved review item `UQ-TAX-01`).
+   - **Duplicate-Withholding Prevention:** When the supplier invoice is later credited and allocated against that advance, `already_withheld_base_money_scaled` records the base already subjected to TDS on the advance; **TDS on the invoice is calculated ONLY on `MAX(0, invoice_taxable_base - already_withheld_base_money_scaled)`** (zero double deduction!).
+3. **Invoice Credit Followed by Partial Payments:**
+   - When the invoice is credited first (`statutory_credit_date < payment_date`), TDS is recognized in full on `statutory_credit_date` (`source_event_kind = 'VoucherCredit'`), reducing `vouchers.net_party_amount_money_scaled` by `tds_money_scaled`.
+   - Subsequent partial or final payments allocated to that invoice MUST **NOT** re-trigger TDS (`already_withheld_base_money_scaled` + partial unique index `uq_wht_event_voucher_recognition`).
+4. **Reversals, Credit/Debit Notes, Cancellations & Write-Offs:**
+   - Reversing/cancelling a voucher or advance payment prior to deposit posts a linked `withholding_events` row (`event_kind = 'Reversal'`, `reversed_event_id`) and reverses the `TDS Payable` / `TDS Receivable` GL leg.
+   - Post-deposit credit notes or settlement write-offs do **NOT** silently mutate historical posted `withholding_events`; any statutory adjustment/refund claim is recorded as a separate `event_kind = 'Adjustment'` entry subject to CA review (`UQ-TAX-02`).
+5. **Regime Boundary Spanning `2026-03-31` and `2026-04-01`:**
+   - **Rule:** The applicable statutory regime (`IT_ACT_1961` vs. `IT_ACT_2025`) is determined strictly by **`withholding_recognition_date`**, NOT `document_date`!
+   - *Example A (Advance on `2026-03-30`, Invoice on `2026-04-05`):* Advance triggers `IT_ACT_1961` on `2026-03-30`; the incremental invoice balance on `2026-04-05` triggers `IT_ACT_2025` on `2026-04-05`.
+   - *Example B (Invoice dated `2026-03-28`, Credited in books on `2026-04-02`, Paid `2026-04-10`):* `withholding_recognition_date = 2026-04-02` → governed by **`IT_ACT_2025`**! (Prior-period accrual cut-off / accounting date rules must be confirmed by CA for late-received March invoices — tracked as `UQ-TAX-03`.)
+
+### 4.3 TCS Statutory Trigger Rules (`TAX-01` — TCS — Distinct from TDS!)
+
+TCS provisions do **NOT** share a single trigger rule across all categories:
+
+1. **Debit-or-Receipt Earlier (`DebitOrReceiptEarlier`):**
+   - Applies to specified goods under **Section `206C(1)`** (1961 Act) / **Section `394(1)`** (2025 Act — e.g., scrap, alcoholic liquor, timber, tendu leaves, specified minerals).
+   - `withholding_recognition_date = MIN(statutory_debit_date, receipt_date)`.
+   - Advance receipt before invoicing triggers TCS on `receipt_date` (`AdvanceReceipt`); subsequent invoicing records `already_withheld_base_money_scaled` so TCS is collected only on the remaining uncollected balance.
+2. **Receipt-Only (`ReceiptOnly`):**
+   - Applies to motor vehicles / specified luxury goods (`206C(1F)`), LRS / overseas tour packages (`206C(1G)`), and historical sale of goods (`206C(1H)` strictly up to `2025-03-31`).
+   - `withholding_recognition_date = receipt_date` ONLY — invoicing/debiting the buyer alone does **NOT** trigger statutory TCS liability; each partial or advance receipt triggers TCS on that receipt's applicable consideration!
+   - **Finance Act, 2025 Omission of `206C(1H)`:** Section `206C(1H)` (0.1% TCS on sale of goods) was **omitted / rendered inapplicable effective `2025-04-01`**. Any historical `206C(1H)` rule MUST have `effective_to = '2025-03-31'` so it can NEVER trigger on receipts dated `>= 2025-04-01`.
+3. **TCS Reversals & Buyer Refunds:**
+   - Reversing a debit-triggered invoice or refunding an advance receipt creates a linked `withholding_events` (`event_kind = 'Reversal'`) reversing `TCS Payable` (if not yet deposited) or recording a CA-reviewed adjustment if already deposited (`UQ-TAX-02`).
 
 ---
 
-## 5. GST Reporting & Export Architecture (`TAX-RULE-05`)
+## 5. Structured Withholding Rule Model (`TAX-02`, `company-schema.sql`)
 
-Raw SQL projections are **NOT** equivalent to GST return tables; `LedgerDesk.Reporting` applies deterministic post-processing rules over persisted voucher/line/tax-breakup snapshots:
+All withholding logic is driven by structured, typed columns in **`withholding_tax_rules`** — never free-text parsing or loose JSON:
 
-1. **GSTR-1 Report & JSON Export:**
-   - **B2B (Table 4):** Outward taxable supplies to GST-registered recipients (`party_gstin_snapshot IS NOT NULL`).
-   - **B2CL (Table 5):** Inter-State supplies to unregistered recipients where statutory invoice gross (`grand_total_money_scaled`) exceeds the **effective-dated B2CL threshold** (configured by effective date, never hardcoded).
-   - **B2CS (Table 7):** Intra-State unregistered supplies + Inter-State unregistered supplies at or below the effective B2CL threshold, aggregated by `(place_of_supply_code, effective_gst_rate)`.
-   - **CDNR / CDNUR (Table 9B):** Registered and large unregistered Sales Returns / Credit & Debit Notes linked to original invoice number & date.
-   - **Nil-Rated / Exempt / Non-GST (Table 8):** Grouped by supply type (`IntraState`/`InterState`) and recipient registration status.
-   - **HSN/SAC Summary (Table 12):** Split into **B2B (`hsn_b2b`)** and **B2C (`hsn_b2c`)** tables with pre-export validation warning enforcing minimum HSN digit length based on company AATO setting (`UpTo5Cr` → min `4` digits; `Above5Cr` → min `6` digits).
-   - **Document Summary (Table 13):** Counts issued, cancelled, and net documents per series using preserved voucher numbers.
-2. **Purchase Register & ITC Reconciliation Export (Excel):**
-   - Lists inward supplies with supplier GSTIN, invoice number/date, taxable value, CGST/SGST/IGST/Cess, RCM flag, and `itc_eligibility` bucket to facilitate reconciliation against portal GSTR-2B.
-3. **GSTR-3B Working Report (Excel / PDF):**
-   - Aggregates Table 3.1 (outward taxable, zero-rated, nil/exempt, inward RCM, non-GST), Table 3.2 (inter-state unregistered), and Table 4 (eligible vs. ineligible Sec 17(5) ITC).
-   - **Mandatory Labeling:** Every GSTR-3B output MUST display the banner: *"Working Summary Only — Reconcile Against GSTR-2B and Verify with a Chartered Accountant / GST Practitioner Before Portal Filing."*
+| Column Group | Structured Columns in `withholding_tax_rules` | Purpose |
+|---|---|---|
+| **Identity & Regime** | `rule_code`, `statutory_regime` (`IT_ACT_1961`/`IT_ACT_2025`), `tax_kind` (`TDS`/`TCS`), `section_code`, `table_item_ref`, `nature_classification`, `rule_version` | Exact statutory traceability (supports IT Act 2025 tabular `Table-I Sl. No.` references) |
+| **Effective Window** | `effective_from`, `effective_to`, `is_active` | Historical reproducibility; referenced rules are frozen by SQLite triggers (`trg_wht_rules_immutable_if_referenced_*`) |
+| **Eligibility & PAN** | `payer_eligibility`, `payee_eligibility`, `pan_condition` (`ValidPanFurnished` / `PanMissingOrInoperative`) | Evaluates against structured `company_profile.entity_type`, `prior_fy_turnover_band`, and `parties.entity_type`, `residency_status`, `pan_status` (enforces Sec `206AA`/`206CC` / `397` higher no-PAN rate) |
+| **Trigger & Thresholds** | `trigger_event_type`, `threshold_type`, `threshold_aggregation_period`, `single_threshold_money_scaled`, `aggregate_threshold_money_scaled` | Drives credit/payment vs. debit/receipt vs. receipt-only timing and FY cumulative threshold evaluation per `(party_id, financial_year_id, section_code)` |
+| **Computation & Rounding** | `calculation_base`, `rate_percentage_scaled`, `surcharge_applicable`, `cess_applicable`, `rounding_method` | Exact decimal base selection (`PreTaxTaxableValue`, `PostTaxInvoiceTotal`, `WholeAdvancePayment`, `ExcessOverThreshold`) and explicit rounding (`CurrencyDisplayScale`, `NearestRupee`, `Section288BNearestTen`, `FloorRupee`, `CeilingRupee`) |
+| **Provenance & Review** | `source_url`, `source_reference`, `review_status` (`Draft`, `PendingProfessionalReview`, `ApprovedByCA`, `Superseded`), `reviewed_by`, `reviewed_at` | Prevents unapproved production seeding; requires `ApprovedByCA` before production activation |
+
+> **No Unverified Production Seeding (`TAX-RULE-05`):** LedgerDesk MUST NOT ship unverified default TDS/TCS rates marked `ApprovedByCA`. Any initial template catalog ships in `PendingProfessionalReview` state and requires CA verification before activation in a live company.
 
 ---
 
-## 6. Statutory Verification Matrix & Open Review Requirements (`TAX-VERIFY-01`)
+## 6. GST Reporting & Export Architecture (`TAX-RULE-06`)
 
-| Statutory Provision / Rule | Classification | Source Checked & Verification Date | Outstanding Pre-Release Verification Requirement |
-|---|---|---|---|
-| **GSTR-1 B2CL Threshold (`₹2,50,000 -> ₹1,00,000`)** | Verified Official Notification | **CBIC Notification No. 12/2024–Central Tax** (dated 10 July 2024, effective **1 August 2024**); checked `2026-12-12` | Confirm no subsequent CBIC notification modified the threshold before client go-live; implement as effective-dated setting |
-| **GSTR-1 Table 12 Mandatory B2B / B2C HSN Split & 4/6-Digit Rule** | Verified Official Advisory | **GSTN Phase-3 Table 12 Advisory** (effective **May 2025** return period); checked `2026-12-12` | Validate exported `hsn_b2b` / `hsn_b2c` JSON nodes against the **current official GSTN Offline Tool** |
-| **Income-tax Act, 2025 TDS/TCS Sections (`392`, `393`, `394`) vs. IT Act 1961 (`192`, `194`-series, `206C`)** | Verified Statutory Framework | **Income-tax Act, 2025** (effective **1 April 2026**, Tax Year 2026–27 onward); checked `2026-12-12` | **Mandatory CA sign-off** on exact sub-section mappings, Finance Act 2026 rates, single/aggregate thresholds, and eligibility conditions before seeding |
-| **Exact GSTN GSTR-1 JSON Schema Version & Field Constraints** | **UNVERIFIED ASSUMPTION** | Not yet validated against current live GSTN Offline Tool JSON schema | **Blocks Client Release:** Obtain latest official GSTN GSTR-1 JSON schema specification and pass official GSTN Offline Tool import tests for B2B, B2CL, B2CS, CDNR, CDNUR, Nil, Table 12, and Table 13 |
-| **Specific GST Slab Rates, Cess Rates & State-Specific Cesses** | **UNVERIFIED ASSUMPTION** | Pending CA review of current CBIC rate notifications | **Blocks Client Release:** CA/GST Practitioner must review and sign off initial `tax_rates` seed data |
-| **MRP Deemed Tax Applicability & Scope** | Business / Niche Statutory Opt-In | Kept disabled by default (`ActualTax`); opt-in per item | Client + CA must confirm if any client SKUs fall under notified MRP valuation rules |
-| **Freight Capitalization vs. Expensing & Invoice Round-Off Mode** | Business-Configurable Policy | Explicitly configurable per charge / per company & snapshotted on voucher | Client + CA confirm default accounting policy during onboarding |
+Raw SQL projections are NOT equivalent to GST return tables; `LedgerDesk.Reporting` applies deterministic post-processing:
+- **GSTR-1:** B2B (Table 4), B2CL (Table 5 — inter-State unregistered with `grand_total > effective_b2cl_threshold`), B2CS (Table 7), CDNR/CDNUR (Table 9B), Nil/Exempt/Non-GST (Table 8), Table 12 split into **`hsn_b2b`** and **`hsn_b2c`** with AATO digit-length validation (`UpTo5Cr` → min `4`, `Above5Cr` → min `6`), Table 13 document summary.
+- **Purchase Register & ITC Reconciliation (Excel):** Supplier GSTIN, invoice details, tax components, RCM flag, and `itc_eligibility` bucket for GSTR-2B reconciliation.
+- **GSTR-3B Working Summary (Excel/PDF):** Table 3.1, Table 3.2, and Table 4; MUST display non-filing working-report disclaimer.
 
+---
+
+## 7. Official Statutory Sources Verified & Unresolved Legal Questions (`TAX-VERIFY-01`)
+
+### 7.1 Official Sources Consulted (Date Accessed: `2026-12-12`)
+
+| Legal Rule | Official Source URL | Provision / Reference | Effective Date | Interpretation Adopted in LedgerDesk | Mandatory CA / GST Review Requirement |
+|---|---|---|---|---|---|
+| **TDS Timing ("Credit or Payment, Whichever Earlier") — 1961 Act** | `https://www.incometax.gov.in/` & `https://www.indiacode.nic.in/` | Income-tax Act, 1961 — Sections `194C`, `194H`, `194I`, `194J`, `194Q` | Historical up to `2026-03-31` | Modeled via `trigger_event_type = 'CreditOrPaymentEarlier'` and `withholding_recognition_date = MIN(credit_date, payment_date)` | CA to verify section-specific exceptions (e.g., `194-IB`, `194M`, `192`) |
+| **TDS & TCS Consolidation — 2025 Act** | `https://www.incometax.gov.in/` & `https://www.indiacode.nic.in/` | Income-tax Act, 2025 — Sections `392` (Salary), `393` (Non-Salary TDS Tables), `394` (TCS Table), `397` (Procedural / PAN / Higher rate framework) | **`2026-04-01`** (Tax Year 2026–27 onward) | Separate `statutory_regime = 'IT_ACT_2025'` + `table_item_ref` resolved strictly on `withholding_recognition_date >= 2026-04-01` | **Mandatory CA sign-off** on exact enacted Table Sl. No., sub-section mappings, Finance Act 2026 rates, and quarterly form codes |
+| **GST Exclusion on Invoice vs. Whole Advance under TDS** | `https://www.incometax.gov.in/` (`incometaxindia.gov.in`) | **CBDT Circular No. 23/2017** (19 Jul 2017) & **CBDT Circular No. 13/2021** (30 Jun 2021, Sec `194Q`) | `2017-07-19` / `2021-07-01` | Invoice credit with separate GST uses `PreTaxTaxableValue`; advance payment before credit uses `WholeAdvancePayment` | CA to confirm applicability under IT Act, 2025 rules & advance-to-invoice GST variance adjustment (`UQ-TAX-01`) |
+| **TCS Timing Distinction (Debit/Receipt vs. Receipt-Only)** | `https://www.incometax.gov.in/` & `https://www.indiacode.nic.in/` | Income-tax Act, 1961 — Sec `206C(1)` (`DebitOrReceiptEarlier`) vs. Sec `206C(1F)` / `206C(1G)` (`ReceiptOnly`); Income-tax Act, 2025 — Sec `394` | `206C` up to `2026-03-31`; Sec `394` from `2026-04-01` | Distinct `trigger_event_type` enums enforced by DB `CHECK` (`DebitOrReceiptEarlier` vs. `ReceiptOnly`) | CA to verify category-by-category trigger mapping under enacted Sec `394` Table |
+| **Omission of Sec `206C(1H)` (0.1% TCS on Sale of Goods)** | `https://www.incometax.gov.in/` | **Finance Act, 2025** amendment to Sec `206C(1H)` | **`2025-04-01`** | Historical `206C(1H)` rules MUST set `effective_to = '2025-03-31'`; disabled from `2025-04-01` onward | CA to verify transitional receipt edge cases across `2025-03-31` |
+| **No-PAN Higher Rate** | `https://www.incometax.gov.in/` & `https://www.indiacode.nic.in/` | Sec `206AA` / `206CC` (1961 Act); Sec `397` framework (2025 Act) | 1961 Act up to `2026-03-31`; 2025 Act from `2026-04-01` | Separate `pan_condition = 'PanMissingOrInoperative'` rules evaluated against `parties.pan_status` | CA to verify section-specific higher rate caps (e.g., 20% general vs. 5% on `194Q`/equivalent, TCS caps) (`UQ-TAX-04`) |
+| **TDS & TCS Deposit Due Dates** | `https://www.incometax.gov.in/` | **Income-tax Rules, 1962 — Rule 30** (TDS: 7th of next month; 30th April for March non-Govt) & **Rule 37CA** (TCS: 7th of next month incl. March) | Active under 1962 Rules *(check 2026 Rules replacement)* | Derived `deposit_due_date` from `withholding_recognition_date` | CA to verify whether new Rules notified under Income-tax Act, 2025 alter Rule 30 / Rule 37CA deadlines (`UQ-TAX-05`) |
+| **Statutory Tax Rounding** | `https://www.incometax.gov.in/` | **Section `288B`** (nearest ₹10, ignoring paise, ≥5 rounds up) | Active | Explicit `rounding_method` enum per rule | CA to confirm transaction-level deduction rounding (nearest ₹1 / paise) vs. challan-level Sec `288B` rounding (`UQ-TAX-06`) |
+| **GSTR-1 B2CL Threshold (`₹1,00,000`)** | `https://www.cbic.gov.in/` | **CBIC Notification No. 12/2024–Central Tax** (10 Jul 2024) | **`2024-08-01`** | Effective-dated B2CL threshold setting (`> ₹1,00,000` inter-State unregistered) | GST Practitioner to confirm no later CBIC revision |
+| **GSTR-1 Table 12 B2B/B2C HSN Split** | `https://www.gst.gov.in/` | **GSTN Phase-3 Table 12 Advisory** | **May 2025** return period | Split `hsn_b2b` / `hsn_b2c` + `company_profile.aato_tier` 4/6-digit validation | **Mandatory official GSTN Offline Tool JSON validation** before client release |
+
+### 7.2 Unresolved Statutory Questions (Do NOT Guess — Pending CA Sign-Off)
+- **`UQ-TAX-01`:** When TDS is deducted on a gross advance payment (`WholeAdvancePayment`, incl. implied GST) and the final tax invoice isolates GST (`PreTaxTaxableValue`), confirm exact credit/excess-TDS adjustment policy when allocating the advance.
+- **`UQ-TAX-02`:** Confirm post-deposit credit-note/refund handling for already-remitted TDS/TCS (quarterly correction statement vs. credit adjustment against future payments).
+- **`UQ-TAX-03`:** Confirm cut-off policy for invoices dated in March (e.g., `2026-03-28`) received and booked in April (`2026-04-02`) across the `IT_ACT_1961` → `IT_ACT_2025` transition.
+- **`UQ-TAX-04`:** Confirm exact enacted Income-tax Act, 2025 section/sub-section numbers and section-specific no-PAN higher-rate caps (general 20% vs. reduced 5% caps for goods purchase / TCS equivalents) and inoperative-PAN (Aadhaar-unlinked) rules.
+- **`UQ-TAX-05`:** Confirm whether Income-tax Rules notified under the Income-tax Act, 2025 retain Rule 30 (TDS 7th / 30th April) and Rule 37CA (TCS 7th) deposit dates unchanged.
+- **`UQ-TAX-06`:** Confirm deduction-level rounding (`NearestRupee` vs. `CurrencyDisplayScale`) vs. challan-level `Section 288B` (`NearestTen`) rounding, and confirm exact current GSTN GSTR-1 JSON schema version before M6b release.
