@@ -1,0 +1,50 @@
+> [!NOTE]
+> **Historical Audit Record (Preserved for Provenance Only):** Originally produced on 2026-12-12 during the Phase 7.5 technical audit prior to Phase 7.5.1 consolidation and Product Owner sign-off (ADR-001, ADR-002). This archived report does **NOT** constitute current Phase 8 approval and is superseded wherever it conflicts with the authoritative Phase 7.5.1 baseline in docs/.
+# LedgerDesk — Phase 7.5 Master Defect & Correction Register
+
+**Total Findings:** `25` (`5 CRITICAL`, `9 HIGH`, `8 MEDIUM`, `3 LOW`)  
+**Original Phase 7.5 Files Modified:** `0` (all proposed fixes stored safely under `C:\REA-Workspace\Vyapar\phase7.5-audit\proposed-corrections\`)
+
+---
+
+## 1. Complete Defect Register
+
+| Finding ID | Severity | Gate | Source Document & Section | Exact Problem | Reproduction / Evidence | Proposed Correction Artifact & Validation |
+|---|---|---|---|---|---|---|
+| `AUD-DB-01` | **CRITICAL** | `G3` | `revised-sqlite-schema.sql` L20–34 | Registry `companies` table is wrapped in `/* ... */` comment; executing SQL never creates `registry.db` | `audit-suite-report.txt`: `DEFECT-C1` (`FAIL`) | `proposed-corrections/registry-schema.sql` -> `FIX-AUD-DB-01-09` (`PASS`) |
+| `AUD-DB-02` | **CRITICAL** | `G3` | `revised-sqlite-schema.sql` (`vouchers`, `payments`, `bank_transfers`, `stock_adjustments`, `stock_movements`) | Missing FY-locking triggers on all 5 operational tables; inserts into `Locked` FY succeed | `audit-suite-report.txt`: `DEFECT-C2` (`FAIL` on all 5 tables) | `proposed-corrections/company-schema.sql` -> `FIX-AUD-DB-02` (`PASS`) |
+| `AUD-DB-03A` | **CRITICAL** | `G3`, `G4` | `revised-sqlite-schema.sql` L609–629 | Direct `INSERT INTO journal_entries(..., status='Posted')` with 0 lines bypasses `BEFORE UPDATE` balance trigger | `audit-suite-report.txt`: `DEFECT-C3A` (`FAIL`) | `proposed-corrections/company-schema.sql` (`trg_journal_entries_insert_guard`) -> `FIX-AUD-DB-03A` (`PASS`) |
+| `AUD-DB-04` | **CRITICAL** | `G3`, `G4` | `revised-sqlite-schema.sql` L548–568 | Duplicate posting succeeds for same `(source_type, source_id)` if caller passes different `posting_key` | `audit-suite-report.txt`: `DEFECT-C4` (`FAIL`) | `proposed-corrections/company-schema.sql` (`posting_action` + `uq_journal_entries_source_action`) -> `FIX-AUD-DB-04` (`PASS`) |
+| `AUD-ACCT-02` | **CRITICAL** | `G4` | `accounting-and-fifo-posting-spec.md` §3.4 | `Payment-Out` debits `AP(amount+discount+write_off)` but omits `Write-Off` on Credit side -> unbalanced JE | Static accounting balance proof (`04-accounting-and-fifo-audit.md`) | `proposed-corrections/spec-correction-patches.md` Patch 1A |
+| `AUD-DB-03B` | **HIGH** | `G3`, `G4` | `revised-sqlite-schema.sql` L631–642 | `Posted -> Reversed` trigger only freezes 4 columns, allowing tampering with `source_type`, `source_id`, `narration`, `posted_at` | `audit-suite-report.txt`: `DEFECT-C3B` (`FAIL`) | `proposed-corrections/company-schema.sql` (freezes all 11 columns) -> `FIX-AUD-DB-03B` (`PASS`) |
+| `AUD-DB-05` | **HIGH** | `G3`, `G5` | `revised-sqlite-schema.sql` (`vouchers`, `voucher_lines`, `stock_movements`) | Negative voucher totals accepted; `DELETE` on Posted voucher cascades & wipes `voucher_lines`; `stock_movements` mutable/deletable | `audit-suite-report.txt`: `DEFECT-C5` (`FAIL`) | `proposed-corrections/company-schema.sql` (non-negative `CHECK`s + immutability triggers) -> `FIX-AUD-DB-05` (`PASS`) |
+| `AUD-DB-07` | **HIGH** | `G3` | `v1-scope-and-readiness-gates.md` §2.2 | Two-database (`registry.db` + `company.db` WAL) backup coordination & write-quiesce protocol unspecified | Spec review (`03-sqlite-schema-audit.md`) | `proposed-corrections/spec-correction-patches.md` Patch 3B |
+| `AUD-DB-08` | **HIGH** | `G3` | `v1-scope-and-readiness-gates.md` §2.2 | No crash-recovery journal if app fails mid-restore between DB swap (`-wal`/`-shm`) and `registry.db` update | Spec review (`03-sqlite-schema-audit.md`) | `registry-schema.sql` (`workspace_operations_log`) + Patch 3B |
+| `AUD-DB-10` | **HIGH** | `G3` | `revised-sqlite-schema.sql` (operational tables + `journal_entries` `UPDATE`) | Out-of-FY dates accepted on `vouchers`, `payments`, `bank_transfers`, `stock_adjustments`, `stock_movements`, and Draft JE `UPDATE`; no ISO date format `CHECK` | `audit-suite-report.txt`: `DEFECT-C10` (`FAIL`) | `proposed-corrections/company-schema.sql` (`GLOB` `CHECK`s + FY date triggers) -> `FIX-AUD-DB-10` (`PASS`) |
+| `AUD-ACCT-01` | **HIGH** | `G4` | `accounting-and-fifo-posting-spec.md` §3.1 | Ambiguous `AR` vs `TDS Receivable` debit leg definition on Sales Invoice | Static algebraic audit (`04-accounting-and-fifo-audit.md`) | `proposed-corrections/spec-correction-patches.md` Patch 1B |
+| `AUD-ACCT-04` | **HIGH** | `G4` | `accounting-and-fifo-posting-spec.md` §3.2 | Purchase Reverse Charge (RCM) payable-to-supplier vs RCM liability split not algebraically closed | Static algebraic audit (`04-accounting-and-fifo-audit.md`) | `proposed-corrections/spec-correction-patches.md` Patch 1C |
+| `AUD-FIFO-01` | **HIGH** | `G5` | `accounting-and-fifo-posting-spec.md` §4.4 | Multi-layer Sales Return allows ambiguous "LIFO or user-selected" restoration | Policy audit (`04-accounting-and-fifo-audit.md`) | `proposed-corrections/spec-correction-patches.md` Patch 2A (deterministic `lot_allocation_id DESC`) |
+| `AUD-SCOPE-01` | **HIGH** | `G8` | `v1-scope-and-readiness-gates.md` §1 & §3, `revised-sqlite-schema.sql` | Unconditional `payment_events` table; Cash Flow vs Cash/Bank Book conflict; conditional TDS/TCS in M2; unallocated data migration | Cross-doc audit (`07-v1-scope-and-delivery-audit.md`) | `optional-cheque-events-schema.sql` + Patch 3C (Product Owner decisions `PO-1..PO-4`) |
+| `AUD-DB-06` | **MEDIUM** | `G3`, `G2` | `revised-sqlite-schema.sql`, `numeric-and-rounding-spec.md` §2.3 | SQLite `SUM()` throws `OperationalError: integer overflow` above `9.22e18` (safe against silent imbalance, but availability hazard on extreme aggregates); `TOTAL()` silently masks 1-tick drift in `REAL` | `audit-suite-report.txt`: `DEFECT-C6` (verified live) | Retain ban on `TOTAL()`; accumulate report aggregates in C# `decimal`; clarify §2.3 wording |
+| `AUD-DB-09` | **MEDIUM** | `G3` | `revised-sqlite-schema.sql` (`companies`) | No DB-level `CHECK` defending `database_path` against `..`, absolute paths, or drive letters | Static DDL inspection | `proposed-corrections/registry-schema.sql` (`CHECK` guards) -> `FIX-AUD-DB-01-09` (`PASS`) |
+| `AUD-ARCH-01` | **MEDIUM** | `G1` | `phase7.5-master-specification.md` §3.2 | Nothing enforces ViewModels cannot reference `Persistence`/`DataAccess` inside Composition Root | Architecture review (`01-architecture-audit.md`) | Patch 4 (automated reflection/NetArchTest guard in `Desktop.Tests`) |
+| `AUD-ARCH-02` | **MEDIUM** | `G1` | `phase7.5-master-specification.md` §3.2 vs §3.3 | Ambiguity on whether `IUnitOfWork`/repository interfaces reside in `Domain` or `Application` | Architecture review (`01-architecture-audit.md`) | Place core abstractions in `LedgerDesk.Domain.Abstractions` |
+| `AUD-FIFO-02` | **MEDIUM** | `G5` | `accounting-and-fifo-posting-spec.md` §4.5 | Unresolved fork for linked Purchase Return when original lot is partially consumed | Policy audit (`04-accounting-and-fifo-audit.md`) | Patch 2B (reject in v1 if `return_qty > lot.remaining`) |
+| `AUD-TAX-01` | **MEDIUM** | `G6`, `G3` | `revised-sqlite-schema.sql` (`tax_rates`) | Allowed mismatched `cgst + sgst != total` or non-zero rate on Exempt/Nil/NonGst rows | `FIX-AUD-DB-10` verification | `proposed-corrections/company-schema.sql` (`CHECK` constraints) -> `PASS` |
+| `AUD-TAX-02` | **MEDIUM** | `G6` | `accounting-and-fifo-posting-spec.md` §5 | Missing AATO 4-digit vs. 6-digit HSN validation check (GSTN May 2025 Phase-3 requirement) | Statutory web verification (`05-tax-and-statutory-audit.md`) | Add AATO setting + GSTR-1 pre-export HSN length warning |
+| `AUD-DEL-01` | **MEDIUM** | `G9` | `v1-scope-and-readiness-gates.md` §3 | Milestone 6 overloads 11 features; M3 lacks mid-restore crash test | Delivery audit (`07-v1-scope-and-delivery-audit.md`) | Split M6 into M6a/M6b; add crash-recovery test to M3 |
+| `AUD-NUM-01` | **LOW** | `G2` | `numeric-and-rounding-spec.md` §2.3 | Minor inaccuracy stating SQLite `SUM()` silently promotes to `REAL` (actually throws `integer overflow`; `TOTAL()` promotes to `REAL`) | Live SQLite test (`DEFECT-C6`) | Clarify §2.3 prose |
+| `AUD-ENV-01` | **LOW** | `G1` | Host environment | Host has `.NET SDK 11.0.100` + `Microsoft.WindowsDesktop.App 10.0.15` (no `10.0.x` SDK) | `dotnet --info` output | Verify `net10.0-windows` build & pin `global.json` in M1 |
+| `AUD-DOC-01` | **LOW** | `G9` | `v1-scope-and-readiness-gates.md` §4 vs §5 | Table cites "10 client delivery safeguards" while §4 lists 7 merged items | Line-by-line inspection | Patch 3A (restore all 10 explicit items) |
+
+---
+
+## 2. Product Owner Decision Checklist Required Before Phase 8
+
+| Decision ID | Question | Recommended Default |
+|---|---|---|
+| `PO-1` | Include Cheque Status & Bounce workflow (`optional-cheque-events-schema.sql`) in v1.0? | **Yes** if client accepts cheques regularly; otherwise **Defer to v1.1** and keep `payment_events` out of v1 migration. |
+| `PO-2` | Confirm v1.0 "Cash Flow" means **Cash & Bank Book (Direct Summary)** and defer Indirect-Method Cash Flow Statement to v2.0? | **Yes (Recommended)** — eliminates ambiguity in Milestone 6. |
+| `PO-3` | Include **TDS/TCS** (effective-dated IT Act 1961 + IT Act 2025 catalog) in v1.0 UI & vouchers (with mandatory CA sign-off)? | **Yes (Recommended)** — schema and rules engine are already designed for it. |
+| `PO-4` | Is client **data migration / CSV master import** Out of v1.0 scope (fresh opening balances only), or a separate Milestone 6b? | **Out of v1.0 core** (or optional M6b CSV importer for Parties & Items only). |
+| `PO-5` | Approve promoting all verified `proposed-corrections/` (`registry-schema.sql`, `company-schema.sql`, `spec-correction-patches.md`) into the authoritative `phase7.5/` baseline? | **Yes (Mandatory to clear `G3`, `G4`, `G5`)**. |

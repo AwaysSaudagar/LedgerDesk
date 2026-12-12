@@ -1,0 +1,80 @@
+# ============================================================================
+# LedgerDesk — Repository .gitignore
+# Protects clean-room source and docs from IDE caches, build outputs,
+# local SQLite databases, WAL/SHM sidecars, backups, logs, and secrets.
+# Approved SQL schema documentation under docs/database/*.sql is NOT ignored.
+# ============================================================================
+
+# Visual Studio / Rider / VS Code / IDE caches
+.vs/
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# .NET build artifacts
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+TestResults/
+*.nupkg
+*.snupkg
+*.AssemblyInfo.cs
+*.cache
+*.log
+*.tlog
+
+# SQLite databases, WAL/SHM sidecars, and workspace backup archives
+*.db
+*.db-*
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.abak
+*.bak
+.staging/
+.pre-restore*/
+
+# Logs, temporary files, and OS noise
+[Ll]ogs/
+*.tmp
+*.temp
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Python / scratch artifacts (not part of LedgerDesk .NET codebase)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+tempCodeRunnerFile.*
+
+# Local secrets & environment-specific configuration
+.env
+.env.*
+appsettings.*.local.json
+secrets.json
+*.pfx
+*.p12
+*.key
+*.pem
+*.cer
+

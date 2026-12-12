@@ -1,0 +1,15 @@
+# HISTORICAL EVIDENCE ONLY (2026-12-12) — Run against pre-7.5.1 proposed-corrections DDL.
+# NOTE: Check #9 (FIX-OPTIONAL-DDL) tested the deferred v2 cheque extension, which is EXCLUDED from v1 per ADR-001 PO-1.
+# Phase 7.5.1 hardened schemas in docs/database/ have NOT yet been executed against SQLite.
+
+[PASS] FIX-AUD-DB-01-09         | Registry standalone DDL created ['companies', 'schema_migrations', 'workspace_operations_log']; 5 unsafe paths rejected by CHECK
+[PASS] FIX-SCHEMA-COUNTS        | Company DDL: tables=29, triggers=30, explicit_indexes=20, integrity=ok
+[PASS] FIX-AUD-DB-02            | Locked FY inserts blocked on ALL 5 operational tables (vouchers, payments, bank_transfers, stock_adjustments, stock_movements)
+[PASS] FIX-AUD-DB-03A           | Direct INSERT as Posted blocked cleanly
+[PASS] FIX-AUD-DB-03B           | Posted->Reversed rejected narration tamper; allowed clean status-only flip
+[PASS] FIX-AUD-DB-04            | Duplicate source posting with different posting_key blocked by uq_journal_entries_source_action
+[PASS] FIX-AUD-DB-05            | Negative totals, Posted voucher DELETE/line-add, and stock_movements edits/deletes all blocked
+[PASS] FIX-AUD-DB-10            | Out-of-FY dates (incl. Draft JE UPDATE), bad date formats, and mismatched GST splits all blocked
+[PASS] FIX-OPTIONAL-DDL         | optional-cheque-events-schema.sql applied cleanly with integrity=ok & fk_violations=0
+
+SUMMARY: 9/9 proposed correction checks PASSED.

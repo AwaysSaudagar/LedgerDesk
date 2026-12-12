@@ -1,0 +1,23 @@
+# HISTORICAL EVIDENCE ONLY (2026-12-12) — Baseline audit run against pre-7.5.1 DDL. Does NOT represent execution of Phase 7.5.1 schemas.
+
+[PASS] SCHEMA     | SCHEMA-COUNTS            | tables=30, triggers=10, explicit_indexes=19, integrity=ok, fk_violations=0
+[FAIL] DEFECT-C1  | REGISTRY-COMMENTED       | CONFIRMED: 'companies' table is inside /* ... */ block comment and not created
+[FAIL] DEFECT-C2  | LOCKED-FY-BYPASS         | CONFIRMED: Locked FY allowed inserts on: ['vouchers', 'payments', 'bank_transfers', 'stock_adjustments', 'stock_movements']
+[FAIL] DEFECT-C3A | DIRECT-POSTED-JE         | CONFIRMED CRITICAL: Direct INSERT with status='Posted' and 0 lines bypassed trg_journal_entries_post_balance_check!
+[FAIL] DEFECT-C3B | REVERSE-FIELD-MUTATE     | CONFIRMED HIGH: Posted->Reversed allowed mutating source_type, source_id, narration, and posted_at!
+[FAIL] DEFECT-C4  | DUP-SOURCE-POSTING       | CONFIRMED CRITICAL: Same (source_type='Voucher', source_id=555) posted twice with different posting_key values!
+[FAIL] DEFECT-C5  | POSTED-VOUCHER-DEL       | CONFIRMED HIGH: Negative grand_total_money_scaled accepted AND Posted voucher DELETE cascaded and wiped voucher_lines!
+[PASS] DEFECT-C6  | SQLITE-SUM-OVERFLOW      | VERIFIED BEHAVIOR: SUM() raised 'OperationalError: integer overflow' (aborts safely, does NOT silently accept unbalanced JE; runtime availability risk if aggregates >9.22e18); whereas TOTAL() returned diff=0.0 (real), masking 1-tick imbalance (confirms ban on TOTAL() and need for C# decimal accumulation)
+[FAIL] DEFECT-C10 | TXN-DATE-RANGE           | CONFIRMED HIGH: Out-of-FY dates accepted on: ['vouchers', 'payments', 'journal_entries(UPDATE)']
+[PASS] SCHEMA     | FK-ENFORCEMENT           | Invalid FK rejected
+[PASS] SCHEMA     | DUP-DOC-NUM              | Duplicate voucher_number in same FY & type rejected
+[PASS] SCHEMA     | TX-ROLLBACK              | RollbackParty count after failed tx = 0
+[PASS] NUMERIC    | NUM-ROUND-MIDPOINT       | Positive/negative AwayFromZero (1.005->1.01, -1.005->-1.01) & Banker ToEven verified
+[PASS] NUMERIC    | NUM-LARGEST-REM          | ₹100 / 3 equal lines -> ['33.34', '33.33', '33.33'] (exact conservation)
+[PASS] NUMERIC    | NUM-OVERFLOW             | Checked Int64 overflow caught cleanly at > 922 trillion
+[PASS] NUMERIC    | NUM-SETTLEMENT-7         | All 7 settlement states (incl. ZeroValue, Overpayment->Unallocated, Reversed) verified
+[PASS] LEDGER     | RPT-001-TRIAL-BAL        | Trial Balance exact: Dr=26279.70 == Cr=26279.70
+[PASS] LEDGER     | FIXTURE-GL-MATCH         | AR_Alpha=916.00 Dr, AP_Beta=753.00 Cr, Inventory=1567.50 Dr
+[PASS] LEDGER     | RPT-002-BAL-SHEET        | Assets=7256.08 == Liab(1068.60) + Eq(11000.00) + NetProfit(-4812.52) [diff=0 ticks]
+
+SUMMARY: total=19, passed=12, defect_reproductions(FAIL)=7
