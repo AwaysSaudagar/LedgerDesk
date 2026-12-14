@@ -1,22 +1,29 @@
-using LedgerDesk.Domain.Common;
+using LedgerDesk.Domain.Numeric;
 
 namespace LedgerDesk.Calculations.Scaling;
 
 /// <summary>
-/// Pure, checked decimal-to-scaled-Int64 conversion helpers (scale = 10,000).
+/// Compatibility helper delegating monetary scaling exclusively to <see cref="Money"/> (NUM-RULE-01 #4).
 /// No floating-point arithmetic, I/O, or system-clock calls are permitted in this assembly.
 /// </summary>
 public static class ScaleConverter
 {
     public static long ToMoneyScaled(decimal amount, MidpointRounding rounding = MidpointRounding.AwayFromZero)
     {
-        decimal scaled = decimal.Round(amount * LedgerDeskConstants.MoneyScale, 0, rounding);
-        return checked((long)scaled);
+        RoundingMode mode = rounding switch
+        {
+            MidpointRounding.AwayFromZero => RoundingMode.AwayFromZero,
+            MidpointRounding.ToEven => RoundingMode.ToEven,
+            MidpointRounding.ToNegativeInfinity => RoundingMode.Floor,
+            MidpointRounding.ToPositiveInfinity => RoundingMode.Ceiling,
+            _ => throw new ArgumentOutOfRangeException(nameof(rounding), rounding, "Unsupported midpoint rounding mode.")
+        };
+
+        return Money.FromDecimal(amount, mode).ScaledValue;
     }
 
     public static decimal FromMoneyScaled(long scaledAmount)
     {
-        return scaledAmount / (decimal)LedgerDeskConstants.MoneyScale;
+        return Money.FromScaled(scaledAmount).ToDecimal();
     }
 }
-
