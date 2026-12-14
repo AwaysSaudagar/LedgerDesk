@@ -99,17 +99,19 @@ public readonly record struct Money : IComparable<Money>, IComparable
     }
 
     /// <summary>
-    /// Checks whether this amount is within an explicit non-negative integer tick tolerance of <paramref name="other"/>
+    /// Checks whether this amount is within an explicit integer tick tolerance in the authoritative range
+    /// <c>0..10</c> ticks (<see cref="LedgerDeskConstants.DefaultSettlementToleranceTicks"/> to
+    /// <see cref="LedgerDeskConstants.MaxSettlementToleranceTicks"/>) of <paramref name="other"/>
     /// without risk of Int64 subtraction overflow (NUM-SPEC-7.5.2 §6).
     /// </summary>
     public bool IsWithinTicks(Money other, long toleranceTicks)
     {
-        if (toleranceTicks < LedgerDeskConstants.DefaultSettlementToleranceTicks)
+        if (toleranceTicks is < LedgerDeskConstants.DefaultSettlementToleranceTicks or > LedgerDeskConstants.MaxSettlementToleranceTicks)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(toleranceTicks),
                 toleranceTicks,
-                "Settlement tolerance ticks must be non-negative.");
+                $"Settlement tolerance ticks must be between {LedgerDeskConstants.DefaultSettlementToleranceTicks} and {LedgerDeskConstants.MaxSettlementToleranceTicks}.");
         }
 
         decimal diff = Math.Abs((decimal)ScaledValue - other.ScaledValue);

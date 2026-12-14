@@ -83,3 +83,23 @@
    - Event-date-driven TDS/TCS calculation engine tested strictly with `Draft` test rules (production statutory seed data remains gated on CA review `UQ-TAX-01`–`06`).
 2. **Milestone 3+:** SQLite schema migrations (`registry.db` & `company.db`), `WorkspacePathGuard`, Dapper `Money`/`Quantity`/`PercentageRate` type handlers, and crash-recoverable `.abak` backup/restore (`BKP-FI-01`–`15`).
 
+
+---
+
+## 6. Milestone 2.1 Closeout Corrections Addendum (`2026-12-14`)
+
+Two narrowly scoped closeout corrections were applied prior to Milestone 2.2:
+
+1. **Settlement Tolerance Upper Bound ([Money.cs](../../src/LedgerDesk.Domain/Numeric/Money.cs) & [MoneyTests.cs](../../tests/LedgerDesk.Calculations.Tests/Domain/MoneyTests.cs)):**
+   - Hardened `Money.IsWithinTicks(Money other, long toleranceTicks)` to enforce the authoritative range `[0, LedgerDeskConstants.MaxSettlementToleranceTicks]` (`0..10` ticks inclusive), throwing `ArgumentOutOfRangeException` for values `< 0` or `> 10`.
+   - Expanded `IsWithinTicks_EnforcesZeroToTenTickRange_AndBoundaryDifferences` to test `-1` tick (rejected), `0` ticks (accepted: exact match vs. 1-tick diff), `5` ticks (exact vs. 6-tick diff), `10` ticks (accepted: `±10` ticks vs. `±11` ticks), `11` ticks (rejected), and `MaxValue` vs. `MinValue` overflow safety.
+2. **Numeric Specification Synchronization ([numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md)):**
+   - Synchronized §3, §4, and §6 with the exact implemented Milestone 2.1 public APIs (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`, `RoundingMode`, `NumericRounding`), explicit true basis-point conversions (`FromBasisPoints`, `ToBasisPointsDecimal`, `ToBasisPointsExact`), exact `Int64` scale & conversion boundaries, zero `op_Implicit`, `0..10` tick bound enforcement, and preserved SQLite `SUM()` vs. `TOTAL()` rules.
+
+### Closeout Verification Results
+- **Full Solution Build (`dotnet build LedgerDesk.sln --configuration Debug -v minimal`):** **`Build succeeded. 0 Warning(s), 0 Error(s)`**, exit code **`0`**, elapsed `00:00:32.26`.
+- **Full Solution Test Suite (`dotnet test LedgerDesk.sln --configuration Debug --no-build --verbosity normal`):** **`70 / 70 Passed, 0 Failed, 0 Skipped`**, exit code **`0`**, elapsed `00:00:09.46`:
+  - `LedgerDesk.Calculations.Tests`: `61 / 61 Passed`
+  - `LedgerDesk.Integration.Tests`: `1 / 1 Passed`
+  - `LedgerDesk.Desktop.Tests`: `8 / 8 Passed`
+- **Targeted Architecture Tests (`--filter "FullyQualifiedName~ArchitectureBoundaryTests"`):** **`7 / 7 Passed`** (`ARCH-TEST-01` through `ARCH-TEST-06`, including `ARCH-TEST-05` zero `float`/`double`, plus MSBuild DAG acyclicity), exit code **`0`**, elapsed `00:00:02.61`.

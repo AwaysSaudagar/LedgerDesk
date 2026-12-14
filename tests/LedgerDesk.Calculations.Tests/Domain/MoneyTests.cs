@@ -135,17 +135,37 @@ public sealed class MoneyTests
     }
 
     [Fact]
-    public void IsWithinTicks_HandlesExactBoundaryExtremeValuesAndInvalidTolerance()
+    public void IsWithinTicks_EnforcesZeroToTenTickRange_AndBoundaryDifferences()
     {
-        Money a = Money.FromScaled(100_000L);
-        Money b = Money.FromScaled(100_005L);
+        Money baseAmount = Money.FromScaled(100_000L);
+        Money plusOneTick = Money.FromScaled(100_001L);
+        Money plusFiveTicks = Money.FromScaled(100_005L);
+        Money plusSixTicks = Money.FromScaled(100_006L);
+        Money plusTenTicks = Money.FromScaled(100_010L);
+        Money minusTenTicks = Money.FromScaled(99_990L);
+        Money plusElevenTicks = Money.FromScaled(100_011L);
+        Money minusElevenTicks = Money.FromScaled(99_989L);
 
-        Assert.True(a.IsWithinTicks(a, 0L));
-        Assert.False(a.IsWithinTicks(b, 0L));
-        Assert.True(a.IsWithinTicks(b, 5L));
-        Assert.False(a.IsWithinTicks(b, 4L));
+        // Out-of-range tolerances rejected (-1 and 11 ticks)
+        Assert.Throws<ArgumentOutOfRangeException>(() => baseAmount.IsWithinTicks(baseAmount, -1L));
+        Assert.Throws<ArgumentOutOfRangeException>(() => baseAmount.IsWithinTicks(baseAmount, LedgerDeskConstants.MaxSettlementToleranceTicks + 1L));
+
+        // 0 ticks: exact match only
+        Assert.True(baseAmount.IsWithinTicks(baseAmount, 0L));
+        Assert.False(baseAmount.IsWithinTicks(plusOneTick, 0L));
+
+        // Interior tolerance (5 ticks): exact boundary vs. just beyond
+        Assert.True(baseAmount.IsWithinTicks(plusFiveTicks, 5L));
+        Assert.False(baseAmount.IsWithinTicks(plusSixTicks, 5L));
+
+        // Maximum allowed tolerance (10 ticks): exact boundary vs. just beyond (both directions)
+        Assert.True(baseAmount.IsWithinTicks(plusTenTicks, LedgerDeskConstants.MaxSettlementToleranceTicks));
+        Assert.True(baseAmount.IsWithinTicks(minusTenTicks, LedgerDeskConstants.MaxSettlementToleranceTicks));
+        Assert.False(baseAmount.IsWithinTicks(plusElevenTicks, LedgerDeskConstants.MaxSettlementToleranceTicks));
+        Assert.False(baseAmount.IsWithinTicks(minusElevenTicks, LedgerDeskConstants.MaxSettlementToleranceTicks));
+
+        // Extreme values do not overflow during comparison
         Assert.False(Money.MaxValue.IsWithinTicks(Money.MinValue, LedgerDeskConstants.MaxSettlementToleranceTicks));
-        Assert.Throws<ArgumentOutOfRangeException>(() => a.IsWithinTicks(b, -1L));
     }
 
     [Fact]

@@ -1,8 +1,8 @@
-# LedgerDesk — Numeric, Scaling, Rounding & Settlement Specification (Phase 7.5.2 Baseline)
+# LedgerDesk — Numeric, Scaling, Rounding & Settlement Specification (Phase 7.5.2 / M2.1 Synchronized)
 
-**Document ID:** `NUM-SPEC-7.5.2`  
+**Document ID:** `NUM-SPEC-7.5.2` (synchronized with Milestone 2.1 Domain API `IMPL-P8-M2.1`)  
 **Gate Coverage:** `G2` (Numeric Model)  
-**Status:** Authoritative Phase 7.5.2 Specification Baseline  
+**Status:** Authoritative Specification Baseline — Synchronized with Implemented `LedgerDesk.Domain.Numeric` Value Objects  
 **Related Documents:** [accounting-and-fifo-spec.md](./accounting-and-fifo-spec.md), [tax-and-statutory-spec.md](./tax-and-statutory-spec.md), [company-schema.sql](../database/company-schema.sql), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md)
 
 ---
@@ -46,15 +46,18 @@ $$\text{Gross}_{\text{money\_scaled}} = \text{Round}\!\left(\frac{(\text{decimal
 
 ---
 
-## 3. Centralized Value Objects (`LedgerDesk.Domain`)
+## 3. Centralized Value Objects (`LedgerDesk.Domain.Numeric`)
 
-| Value Object | Backing Representation | Core Responsibilities |
+All value objects are immutable `readonly record struct` types backed by signed 64-bit integers (`long`, canonical scale `10,000`), use checked arithmetic, expose **zero implicit conversion operators** (`op_Implicit`) to prevent hidden rounding or precision loss, and never use `float` or `double`.
+
+| Value Object | Backing Representation | Implemented Milestone 2.1 Public API & Invariants |
 |---|---|---|
-| `Money` | `readonly record struct` wrapping `long ScaledValue` (`10^4`) | `FromDecimal(decimal, MidpointRounding)`, `ToDecimal()`, `FromScaled(long)`, checked `+`, `-`, unary `-`, comparisons, `Format(CurrencyDisplayScale)` |
-| `Quantity` | `readonly record struct` wrapping `long ScaledValue` (`10^4`) | `FromDecimal(decimal, int unitDecimals)`, `ToDecimal()`, checked `+`, `-`, unit conversion scaling |
-| `PercentageRate` | `readonly record struct` wrapping `long ScaledValue` (`10^4`) | `FromPercent(decimal)` (`18m -> 180_000`), `ToPercent()`, `ApplyTo(Money, RoundingRule)` |
-| `TaxAmount` | `readonly record struct` (`Cgst`, `Sgst`, `Igst`, `Cess`, `AdditionalCess`) | Immutable tax breakdown tuple with checked `TotalTax` (`Money`) |
-| `ExchangeRate` | `readonly record struct` wrapping `long ScaledValue` (`10^6`) | Reserved for deferred multi-currency (v2+) |
+| `Money` | `readonly record struct` wrapping `long ScaledValue` (`10^4`; range `±922,337,203,685,477.5807`) | Factories: `FromScaled(long)`, `FromDecimal(decimal, RoundingMode = AwayFromZero)`, `FromDecimalExact(decimal)` *(rejects >4 decimals)*. Conversions/ops: `ToDecimal()`, checked `+`, `-`, unary `+`/`-`, `Add`, `Subtract`, `Negate`, `Abs`, `MultiplyBy(Quantity, RoundingMode)`, `RoundTo(int, RoundingMode)`, `Sum(IEnumerable<Money>)` *(accumulates in exact `decimal`)*, `IsWithinTicks(Money, long)` *(enforces `0..10` ticks)*, `Format(int displayScale = 2, string? currencySymbol = null, IFormatProvider? formatProvider = null)`, `IComparable<Money>`. |
+| `Quantity` | `readonly record struct` wrapping `long ScaledValue` (`10^4`) | Factories: `FromScaled(long)`, `FromDecimal(decimal, int unitDecimalPlaces = 4, RoundingMode = AwayFromZero)`, `FromDecimalExact(decimal, int unitDecimalPlaces = 4)`, `FromNonNegativeDecimal(...)`, `FromPositiveDecimal(...)`. Conversions/ops: `ToDecimal()`, checked `+`, `-`, unary `+`/`-`, `Add`, `Subtract`, `Negate`, `Abs`, `ConvertUnit(decimal conversionFactor, int targetUnitDecimalPlaces = 4, RoundingMode = AwayFromZero)` *(rejects `<= 0` factor)*, `Format(int unitDecimalPlaces = 4, IFormatProvider? formatProvider = null)`, `IComparable<Quantity>`. |
+| `PercentageRate` | `readonly record struct` wrapping non-negative `long ScaledValue` (`percent × 10^4`; rejects `< 0`) | Factories: `FromScaled(long)`, `FromPercent(decimal, RoundingMode = AwayFromZero)`, `FromPercentExact(decimal)`, `FromBoundedPercent(decimal, decimal maxPercent = 100m, RoundingMode = AwayFromZero)`, explicit true basis-point conversion `FromBasisPoints(long)` (`18% = 1,800 bps -> 180,000`). Conversions/ops: `ToPercent()`, `ToFraction()` (`/ 1,000,000m`), `ToBasisPointsDecimal()`, `ToBasisPointsExact()` *(throws on sub-bps rates)*, `ApplyTo(Money, RoundingMode)` & `ApplyTo(Money, int resultDecimalPlaces, RoundingMode)`, checked `+`, `-` *(rejects negative result)*, `Format(int decimalPlaces = 2, IFormatProvider? formatProvider = null)`, `IComparable<PercentageRate>`. |
+| `TaxAmount` | `readonly record struct` (`Cgst`, `Sgst`, `Igst`, `Cess`, `AdditionalCess` as `Money`) | Factories: `Create(cgst, sgst, igst, cess, additionalCess)`, `ForIntraState(cgst, sgst, cess, additionalCess)`, `ForInterState(igst, cess, additionalCess)`, `Zero`. Enforces non-negative components, intra-state (`CGST`/`SGST`) vs. inter-state (`IGST`) exclusivity, and construction-time checked overflow validation. Computed properties: `TotalGst`, `TotalCess`, `TotalTax`, `IsZero`, `IsIntraState`, `IsInterState`. Checked `+`, `-`, `FormatSummary(int displayScale = 2, IFormatProvider? formatProvider = null)`, `IComparable<TaxAmount>`. |
+| `RoundingMode` & `NumericRounding` | `enum RoundingMode` (`AwayFromZero`, `ToEven`, `Floor`, `Ceiling`) + exact `decimal` helper | Centralizes validated `0..4` decimal rounding (`NumericRounding.Round`, `RoundToInt64`, `ValidateDecimalPlaces`) across all value objects with zero floating-point math. |
+| `ExchangeRate` | `readonly record struct` wrapping `long ScaledValue` (`10^6`) | Reserved for deferred multi-currency (v2+; not implemented in v1). |
 
 ---
 
@@ -74,7 +77,7 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 | 8 | **Report & UI display** | Formatted to `company_profile.currency_display_scale` (`0..4` decimals, default `2`) | Display-only | Formatting NEVER feeds back into persisted ledger balances |
 
 > [!NOTE]
-> `MidpointRounding.AwayFromZero` is the default v1 commercial invoicing convention, NOT an unchangeable assumption of statutory law. All rounding helpers accept an explicit `RoundingPolicy` so `ToEven`, `Floor`, or `Ceiling` can be selected cleanly where required.
+> `RoundingMode.AwayFromZero` is the default v1 commercial invoicing convention, NOT an unchangeable assumption of statutory law. All rounding helpers and value-object rounding methods accept an explicit `RoundingMode` (`AwayFromZero`, `ToEven`, `Floor`, or `Ceiling`) so alternative policies can be selected cleanly where required.
 
 ---
 
@@ -108,8 +111,8 @@ A voucher has **two distinct monetary totals** whenever statutory withholding (`
 
 With `MONEY_SCALE = 10,000`, 1 storage tick equals `₹0.0001`. Settlement comparisons NEVER use floating-point epsilons smaller than 1 tick.
 
-- **Default Tolerance (`SETTLEMENT_TOLERANCE_TICKS`):** `0` ticks (exact integer match).
-- **Optional Dust Close-Out Tolerance:** `0..10` integer ticks (`₹0.0000`–`₹0.0010`); any residual closed out within tolerance MUST be explicitly recorded in `write_off_money_scaled` and posted to the `Write-Off / Round-Off` ledger account — never silently discarded.
+- **Default Tolerance (`LedgerDeskConstants.DefaultSettlementToleranceTicks`):** `0` ticks (exact integer match).
+- **Optional Dust Close-Out Tolerance (`0..10` ticks, enforced by `Money.IsWithinTicks` against `LedgerDeskConstants.MaxSettlementToleranceTicks = 10`):** `0..10` integer ticks (`₹0.0000`–`₹0.0010`); values `< 0` or `> 10` throw `ArgumentOutOfRangeException`. Any residual closed out within tolerance MUST be explicitly recorded in `write_off_money_scaled` and posted to the `Write-Off / Round-Off` ledger account — never silently discarded.
 
 Let $N = \text{net\_party\_amount\_money\_scaled}$, $A = \sum(\text{allocated} + \text{discount} + \text{write\_off})$ across non-reversed `payment_allocations`, and $B = N - A$:
 
