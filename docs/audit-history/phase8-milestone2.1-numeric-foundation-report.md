@@ -97,9 +97,15 @@ Two narrowly scoped closeout corrections were applied prior to Milestone 2.2:
    - Synchronized §3, §4, and §6 with the exact implemented Milestone 2.1 public APIs (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`, `RoundingMode`, `NumericRounding`), explicit true basis-point conversions (`FromBasisPoints`, `ToBasisPointsDecimal`, `ToBasisPointsExact`), exact `Int64` scale & conversion boundaries, zero `op_Implicit`, `0..10` tick bound enforcement, and preserved SQLite `SUM()` vs. `TOTAL()` rules.
 
 ### Closeout Verification Results
-- **Full Solution Build (`dotnet build LedgerDesk.sln --configuration Debug -v minimal`):** **`Build succeeded. 0 Warning(s), 0 Error(s)`**, exit code **`0`**, elapsed `00:00:32.26`.
-- **Full Solution Test Suite (`dotnet test LedgerDesk.sln --configuration Debug --no-build --verbosity normal`):** **`70 / 70 Passed, 0 Failed, 0 Skipped`**, exit code **`0`**, elapsed `00:00:09.46`:
-  - `LedgerDesk.Calculations.Tests`: `61 / 61 Passed`
-  - `LedgerDesk.Integration.Tests`: `1 / 1 Passed`
-  - `LedgerDesk.Desktop.Tests`: `8 / 8 Passed`
-- **Targeted Architecture Tests (`--filter "FullyQualifiedName~ArchitectureBoundaryTests"`):** **`7 / 7 Passed`** (`ARCH-TEST-01` through `ARCH-TEST-06`, including `ARCH-TEST-05` zero `float`/`double`, plus MSBuild DAG acyclicity), exit code **`0`**, elapsed `00:00:02.61`.
+1. **Full Solution Build (`TreatWarningsAsErrors=true`):**
+   - Command: `dotnet build LedgerDesk.sln --configuration Debug -p:TreatWarningsAsErrors=true -v minimal`
+   - Result: **`Build succeeded. 0 Warning(s), 0 Error(s)`**, exit code **`0`** (`00:00:29.34`).
+2. **Full Solution Test Suite:**
+   - Command: `dotnet test LedgerDesk.sln --configuration Debug --no-build --verbosity normal`
+   - Result: **`70 / 70 Passed, 0 Failed, 0 Skipped`**, exit code **`0`** (`00:00:11.36`) — `LedgerDesk.Calculations.Tests: 61/61`, `LedgerDesk.Integration.Tests: 1/1`, `LedgerDesk.Desktop.Tests: 8/8`.
+3. **Focused Money Tolerance Tests:**
+   - Command: `dotnet test tests/LedgerDesk.Calculations.Tests/LedgerDesk.Calculations.Tests.csproj --configuration Debug --no-build --filter "FullyQualifiedName~IsWithinTicks" --verbosity normal`
+   - Result: **`1 / 1 Passed`** (`MoneyTests.IsWithinTicks_EnforcesZeroToTenTickRange_AndBoundaryDifferences`), exit code **`0`** (`00:00:02.75`).
+4. **Architecture Boundary Tests:**
+   - Command: `dotnet test tests/LedgerDesk.Desktop.Tests/LedgerDesk.Desktop.Tests.csproj --configuration Debug --no-build --filter "FullyQualifiedName~ArchitectureBoundaryTests" --verbosity normal`
+   - Result: **`7 / 7 Passed`** (`ARCH-TEST-01` through `ARCH-TEST-06`, including `ARCH-TEST-05` zero `float`/`double`, plus `ProjectReferenceGraph_IsStrictlyAcyclicAndMatchesAuthoritativeMatrix`), exit code **`0`** (`00:00:02.76`).

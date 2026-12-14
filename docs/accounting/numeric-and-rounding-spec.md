@@ -67,10 +67,10 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 
 | # | Context | Default Policy (v1 INR) | Configurable? | Invariant / Notes |
 |---|---|---|---|---|
-| 1 | **Line-level discount** | Exact `decimal` → round to currency display scale (`2` decimals, `MidpointRounding.AwayFromZero`) | Yes | Persisted on `voucher_lines.discount_money_scaled` |
-| 2 | **Line-level GST (CGST/SGST/IGST/Cess)** | Exact `decimal` → round each tax component to `2` decimals (`AwayFromZero`) | Yes | Intra-state splits explicitly via `cgst_percentage_scaled` and `sgst_percentage_scaled` |
+| 1 | **Line-level discount** | Exact `decimal` → round to currency display scale (`2` decimals, `RoundingMode.AwayFromZero`) | Yes | Persisted on `voucher_lines.discount_money_scaled` |
+| 2 | **Line-level GST (CGST/SGST/IGST/Cess)** | Exact `decimal` → round each tax component to `2` decimals (`RoundingMode.AwayFromZero`) | Yes | Intra-state splits explicitly via `cgst_percentage_scaled` and `sgst_percentage_scaled` |
 | 3 | **Voucher-level tax aggregation** | Exact sum of rounded line-level tax components + charge taxes, grouped by `voucher_tax_breakups` key | Fixed | Guarantees printed line taxes equal voucher tax summary & GSTR-1 rate buckets |
-| 4 | **Additional charges (`voucher_charges`)** | Charge taxable & charge tax rounded to `2` decimals (`AwayFromZero`) | Yes | Included in `voucher_tax_breakups` |
+| 4 | **Additional charges (`voucher_charges`)** | Charge taxable & charge tax rounded to `2` decimals (`RoundingMode.AwayFromZero`) | Yes | Included in `voucher_tax_breakups` |
 | 5 | **Multi-item landed-cost / freight allocation** | Pro-rata by taxable value in `decimal` using **largest-remainder allocation** so $\sum \text{allocated} = \text{total\_charge}$ to the exact storage tick | Fixed (conservation invariant) | Prevents 1-tick drift between voucher total and FIFO inventory valuation |
 | 6 | **Final invoice round-off** | Optional (`Enabled`/`Disabled`); Modes: `Nearest`, `Floor`, `Ceiling`; Increments: `1, 5, 10, 50, 100, 1000` major units | Yes (persisted per voucher) | Residual `round_off = grand_total - pre_round_total` posted explicitly to `Round Off` ledger |
 | 7 | **General Ledger posting** | **ZERO rounding during posting** — lines post exact persisted `*_money_scaled` amounts | Fixed (hard invariant) | $\sum \text{debit\_money\_scaled} \equiv \sum \text{credit\_money\_scaled}$ to exact `0` ticks |
@@ -78,6 +78,8 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 
 > [!NOTE]
 > `RoundingMode.AwayFromZero` is the default v1 commercial invoicing convention, NOT an unchangeable assumption of statutory law. All rounding helpers and value-object rounding methods accept an explicit `RoundingMode` (`AwayFromZero`, `ToEven`, `Floor`, or `Ceiling`) so alternative policies can be selected cleanly where required.
+>
+> **Implementation Status Boundary:** As of Milestone 2.1, the centralized Domain numeric value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), `RoundingMode`, `NumericRounding`, canonical scale constants, and `Money.IsWithinTicks` (`0..10` ticks) are **implemented and tested**. The full eight-context voucher rounding policy engine, largest-remainder freight allocator, Net AR/AP settlement calculator, 7-state payment classifier (§5–§6), and Dapper type handlers remain **planned for Milestones 2.2–4**.
 
 ---
 
