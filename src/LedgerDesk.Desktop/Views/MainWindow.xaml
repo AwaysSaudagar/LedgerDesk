@@ -1,0 +1,104 @@
+<Window x:Class="LedgerDesk.Desktop.Views.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d"
+        Title="{Binding WindowTitle}"
+        Width="860"
+        Height="520"
+        MinWidth="720"
+        MinHeight="440"
+        WindowStartupLocation="CenterScreen"
+        Background="#F6F8FA">
+    <Grid Margin="28">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,18">
+            <TextBlock Text="LedgerDesk"
+                       FontSize="28"
+                       FontWeight="SemiBold"
+                       Foreground="#111827" />
+            <TextBlock Text="Offline-First Double-Entry Accounting &amp; Inventory — Phase 8 Milestone 1 Shell"
+                       FontSize="13"
+                       Foreground="#4B5563"
+                       Margin="0,4,0,0" />
+        </StackPanel>
+
+        <Border Grid.Row="1"
+                Background="#FFFFFF"
+                BorderBrush="#D1D5DB"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="18"
+                Margin="0,0,0,16">
+            <StackPanel>
+                <TextBlock Text="Startup &amp; Dependency Injection Status"
+                           FontSize="15"
+                           FontWeight="SemiBold"
+                           Foreground="#111827"
+                           Margin="0,0,0,10" />
+                <TextBlock Text="{Binding StatusMessage}"
+                           FontSize="14"
+                           Foreground="#065F46"
+                           FontWeight="Medium"
+                           TextWrapping="Wrap" />
+                <TextBlock Text="{Binding ReportingStatus}"
+                           FontSize="12.5"
+                           Foreground="#374151"
+                           Margin="0,8,0,0"
+                           TextWrapping="Wrap" />
+            </StackPanel>
+        </Border>
+
+        <Border Grid.Row="2"
+                Background="#FFFFFF"
+                BorderBrush="#D1D5DB"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="18">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="170" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Grid.Column="0" Text=".NET Runtime:" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,12,10" />
+                <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding FrameworkInfo}" Foreground="#111827" Margin="0,0,0,10" />
+
+                <TextBlock Grid.Row="1" Grid.Column="0" Text="Workspace Root:" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,12,10" />
+                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding WorkspaceDirectory}" Foreground="#111827" TextWrapping="Wrap" Margin="0,0,0,10" />
+
+                <TextBlock Grid.Row="2" Grid.Column="0" Text="Structured Logs:" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,12,10" />
+                <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding LogDirectory}" Foreground="#111827" TextWrapping="Wrap" Margin="0,0,0,10" />
+
+                <TextBlock Grid.Row="3" Grid.Column="0" Text="Architecture Mode:" FontWeight="SemiBold" Foreground="#374151" Margin="0,0,12,0" />
+                <TextBlock Grid.Row="3" Grid.Column="1" Text="Clean Layered MVVM (Domain ← Calculations ← Application ← Persistence/DataAccess ‖ Reporting ← Desktop)" Foreground="#111827" TextWrapping="Wrap" />
+            </Grid>
+        </Border>
+
+        <DockPanel Grid.Row="3" Margin="0,16,0,0">
+            <Button Content="Refresh Diagnostics"
+                    Command="{Binding RefreshStatusCommand}"
+                    DockPanel.Dock="Right"
+                    Padding="14,7"
+                    FontWeight="Medium" />
+            <TextBlock Text="Milestone 1 Foundation Verified — Zero business logic in WPF code-behind."
+                       VerticalAlignment="Center"
+                       Foreground="#6B7280"
+                       FontSize="12" />
+        </DockPanel>
+    </Grid>
+</Window>
+

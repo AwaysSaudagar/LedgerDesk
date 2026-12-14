@@ -57,7 +57,7 @@ LedgerDesk is an offline-first Windows desktop accounting, billing, and FIFO inv
 - [Clean-Room Tax & Statutory Compliance Specification](docs/accounting/tax-and-statutory-spec.md) — GST, MRP deemed tax, RCM/ITC, event-date-driven TDS/TCS (`Income-tax Act, 2025` & `Income-tax Rules, 2026`, `G.S.R. 198(E)`, `Rule 218`/`219`), GSTR-1/3B reporting, official source matrix, and mandatory CA/GSTN release gate.
 
 ### Database & Recovery Specifications
-- [Registry Database Schema (`registry-schema.sql`)](docs/database/registry-schema.sql) — 3-table, 6-trigger, 2-index registry DDL with canonical UUID v4 checks, `destination_archive_path`, `ArchiveStaged`, and 9-state backup/restore journal *(verified on file-backed WAL SQLite `3.45.3`)*.
+- [Registry Database Schema (`registry-schema.sql`)](docs/database/registry-schema.sql) — 3-table, 6-trigger, 2-index registry DDL with canonical UUID v4 checks, `destination_archive_path`, `ArchiveStaged`, and 11-state backup/restore journal *(verified on file-backed WAL SQLite `3.45.3`)*.
 - [Company Database Schema (`company-schema.sql`)](docs/database/company-schema.sql) — 30-table, 54-trigger, 25-index v1 company DDL (`PO-1` clean, Net AR/AP column, calendar-date `CHECK`s, full `36/36` `withholding_events` & `29/29` `withholding_tax_rules` immutability, multi-invoice payment withholding allocations) *(verified on file-backed WAL SQLite `3.45.3`)*.
 - [Crash-Recoverable Backup & Restore Specification](docs/database/backup-and-restore-spec.md) — Crash-recoverable backup (`BKP-13` `ArchiveStaged` startup recovery + `.quarantine/`) & restore state machine, WAL/SHM bundle hygiene, and `BKP-FI-01`–`15`.
 

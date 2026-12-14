@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>LedgerDesk.Integration.Tests</RootNamespace>
+    <AssemblyName>LedgerDesk.Integration.Tests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\LedgerDesk.Domain\LedgerDesk.Domain.csproj" />
+    <ProjectReference Include="..\..\src\LedgerDesk.Calculations\LedgerDesk.Calculations.csproj" />
+    <ProjectReference Include="..\..\src\LedgerDesk.Application\LedgerDesk.Application.csproj" />
+    <ProjectReference Include="..\..\src\LedgerDesk.Persistence\LedgerDesk.Persistence.csproj" />
+    <ProjectReference Include="..\..\src\LedgerDesk.DataAccess\LedgerDesk.DataAccess.csproj" />
+    <ProjectReference Include="..\..\src\LedgerDesk.Reporting\LedgerDesk.Reporting.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="NSubstitute" Version="6.2.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>
+

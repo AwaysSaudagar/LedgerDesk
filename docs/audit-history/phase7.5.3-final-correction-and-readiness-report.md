@@ -59,9 +59,9 @@ All binding Product Owner decisions (`PO-1` Cheque deferred to v2, `PO-2` Cash &
 - **Root Defect:** If the process crashed after moving/writing the final `.abak` archive and deleting `.staging/<op>/` but before updating `workspace_operations_log.state = 'Completed'`, startup recovery saw `Staged` with no staging directory and lacked both the recorded archive destination path and a deterministic verify-or-quarantine recovery rule.
 - **Correction Applied:**
   - Added immutable column `destination_archive_path TEXT` (mandatory `CHECK` for `Backup`; forbidden for `Restore`; validated against relative/UNC/traversal misuse and canonicalized by `WorkspacePathGuard`).
-  - Added state `'ArchiveStaged'` to `workspace_operations_log.state` (total 9 states: `Idle`, `Staged`, `ArchiveStaged`, `Quiesced`, `LiveBackedUp`, `TargetReplaced`, `RegistryCommitted`, `CleanedUp`, `Completed`, `Failed`, `RolledBack` — 11 enum values total across Backup & Restore lifecycles).
+  - Added state `'ArchiveStaged'` to `workspace_operations_log.state`, bringing the schema's `CHECK` constraint to **11 permitted persisted state values**: `Staged`, `ArchiveStaged`, `Quiesced`, `LiveBackedUp`, `TargetReplaced`, `RegistryCommitted`, `Completed`, `RollbackInProgress`, `RolledBack`, `Failed`, and `ManualRecoveryRequired`. (`Idle` is conceptual prior to row insertion and is not a persisted state; `trg_workspace_ops_insert_guard` enforces direct insertion in `Staged`.)
   - Enforced the Backup state sequence:
-    1. `Idle -> Staged` (record `destination_archive_path` + `staging_path`)
+    1. Insert operation row directly in `Staged` (recording immutable `destination_archive_path` and `staging_rel_path`; enforced by `trg_workspace_ops_insert_guard` — `Idle` is not a persisted state)
     2. Build `.staging/<op>/backup.abak.tmp`, compute SHA-256, verify ZIP/manifest/SQLite integrity
     3. Atomic same-volume move to `destination_archive_path`
     4. Persist `Staged -> ArchiveStaged` with verified `archive_sha256` **before** deleting `.staging/<op>/`
@@ -119,12 +119,13 @@ All binding Product Owner decisions (`PO-1` Cheque deferred to v2, `PO-2` Cash &
 - **New Column:** `workspace_operations_log.destination_archive_path TEXT` with `CHECK`:
   - Mandatory and non-empty when `operation_type = 'Backup'`; MUST be `NULL` when `operation_type = 'Restore'`.
   - Rejects relative traversal (`*..*`), whitespace padding, or wildcards (`*`, `?`, `[`, `]`) at SQL defense-in-depth layer (OS canonical containment & NTFS reparse-point checks enforced by `WorkspacePathGuard`).
-- **Updated State Enum:** Added `'ArchiveStaged'` to `workspace_operations_log.state CHECK (...)`.
+- **Updated State Enum:** Added `'ArchiveStaged'` to `workspace_operations_log.state CHECK (...)` (**11 permitted persisted states** total: `Staged`, `ArchiveStaged`, `Quiesced`, `LiveBackedUp`, `TargetReplaced`, `RegistryCommitted`, `Completed`, `RollbackInProgress`, `RolledBack`, `Failed`, `ManualRecoveryRequired`; `Idle` is not a persisted state).
+- **Insert Guard `trg_workspace_ops_insert_guard`:** Every new workspace operation MUST be inserted directly in `'Staged'` (`WOP_INSERT_STAGED_ONLY`).
 - **Updated Trigger `trg_workspace_ops_transition_guard`:**
-  - Freezes `destination_archive_path` immutably (`NEW.destination_archive_path IS NOT OLD.destination_archive_path -> RAISE(ABORT, 'OPS_IDENTITY_IMMUTABLE')`).
-  - Allows Backup transitions: `Idle -> Staged | Failed`, `Staged -> ArchiveStaged | Completed | Failed`, `ArchiveStaged -> Completed | Failed`.
-  - Enforces non-null 64-hex `archive_sha256` whenever a Backup enters `ArchiveStaged` or `Completed` (`OPS_ARCHIVE_HASH_REQUIRED`).
-  - Preserves terminal freeze on `Completed`, `CleanedUp`, `Failed`, `RolledBack`.
+  - Freezes `destination_archive_path` immutably (`OLD.destination_archive_path IS NOT NEW.destination_archive_path -> RAISE(ABORT, 'WOP_IDENTITY_IMMUTABLE')`).
+  - Allows Backup transitions: `Staged -> ArchiveStaged | Completed (verified startup recovery only) | Failed`, `ArchiveStaged -> Completed | Failed`.
+  - Enforces non-null 64-hex `archive_sha256` whenever a Backup enters `ArchiveStaged` or `Completed` (`WOP_ARCHIVE_HASH_REQUIRED`).
+  - Preserves terminal freeze on `Completed`, `RolledBack`, `Failed`, and `ManualRecoveryRequired` (`WOP_TERMINAL_IMMUTABLE`).
 
 ### 4.2 `company-schema.sql` (`DB-CMP-7.5.3`) — Verified Inventory: `30` Tables, `54` Triggers, `25` Indexes
 *(Net `+2` partial unique indexes on `withholding_events` compared to Phase 7.5.2's `23` indexes.)*
@@ -170,9 +171,9 @@ All binding Product Owner decisions (`PO-1` Cheque deferred to v2, `PO-2` Cash &
 Executed against real disk-backed `.db` files with `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;`:
 1. **`FILE-REG-BKP-13` — `PASS`:**
    - Verified `registry-schema.sql` loaded cleanly in WAL mode (`PRAGMA journal_mode = wal`, `integrity_check = ok`, `foreign_key_check = 0`, `3` tables, `6` triggers, `2` indexes).
-   - Valid `Backup` lifecycle (`Idle -> Staged -> ArchiveStaged -> Completed`) passed with recorded `destination_archive_path` and 64-hex `archive_sha256`.
+   - Valid `Backup` lifecycle (direct `INSERT` in `Staged -> ArchiveStaged -> Completed`) passed with recorded `destination_archive_path` and 64-hex `archive_sha256`.
    - Corrupt-archive quarantine path (`Staged -> ArchiveStaged -> Failed`) passed.
-   - Rejected missing `destination_archive_path` on `Backup`, rejected `ArchiveStaged` without `archive_sha256` (`OPS_ARCHIVE_HASH_REQUIRED`), rejected mutating `destination_archive_path` (`OPS_IDENTITY_IMMUTABLE`), and rejected post-`Completed` updates (`OPS_TERMINAL_IMMUTABLE`).
+   - Rejected missing `destination_archive_path` on `Backup`, rejected `ArchiveStaged` without `archive_sha256` (`WOP_ARCHIVE_HASH_REQUIRED`), rejected mutating `destination_archive_path` (`WOP_IDENTITY_IMMUTABLE`), and rejected post-`Completed` updates (`WOP_TERMINAL_IMMUTABLE`).
 2. **`FILE-CMP-LOAD` — `PASS`:**
    - Verified `company-schema.sql` loaded cleanly in WAL mode: **`30` tables, `54` triggers, `25` indexes, `PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check = 0`**.
 3. **`FILE-TAX-04-MULTI` — `PASS`:**

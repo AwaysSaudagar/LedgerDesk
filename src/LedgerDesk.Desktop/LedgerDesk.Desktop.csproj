@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <RootNamespace>LedgerDesk.Desktop</RootNamespace>
+    <AssemblyName>LedgerDesk.Desktop</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LedgerDesk.Domain\LedgerDesk.Domain.csproj" />
+    <ProjectReference Include="..\LedgerDesk.Application\LedgerDesk.Application.csproj" />
+    <ProjectReference Include="..\LedgerDesk.Persistence\LedgerDesk.Persistence.csproj" />
+    <ProjectReference Include="..\LedgerDesk.DataAccess\LedgerDesk.DataAccess.csproj" />
+    <ProjectReference Include="..\LedgerDesk.Reporting\LedgerDesk.Reporting.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
+    <PackageReference Include="Serilog" Version="4.4.2" />
+    <PackageReference Include="Serilog.Extensions.Logging" Version="11.0.1" />
+    <PackageReference Include="Serilog.Sinks.Debug" Version="3.0.1" />
+    <PackageReference Include="Serilog.Sinks.File" Version="8.0.0" />
+  </ItemGroup>
+
+</Project>
+

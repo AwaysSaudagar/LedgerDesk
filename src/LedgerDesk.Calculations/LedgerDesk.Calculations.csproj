@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>LedgerDesk.Calculations</RootNamespace>
+    <AssemblyName>LedgerDesk.Calculations</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LedgerDesk.Domain\LedgerDesk.Domain.csproj" />
+  </ItemGroup>
+
+</Project>
+

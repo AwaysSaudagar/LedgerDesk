@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>LedgerDesk.DataAccess</RootNamespace>
+    <AssemblyName>LedgerDesk.DataAccess</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\LedgerDesk.Domain\LedgerDesk.Domain.csproj" />
+    <ProjectReference Include="..\LedgerDesk.Application\LedgerDesk.Application.csproj" />
+    <ProjectReference Include="..\LedgerDesk.Persistence\LedgerDesk.Persistence.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Dapper" Version="2.1.100" />
+  </ItemGroup>
+
+</Project>
+
