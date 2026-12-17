@@ -86,14 +86,13 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 - **M2.2.1:** Accounting domain enums (`LedgerDesk.Domain.Accounting`) and immutable calculation contracts (`RoundingPolicySnapshot` and GST, settlement, FIFO, and withholding input/result contracts).
 - **M2.2.2:** Centralized rounding engine (`IRoundingPolicyEngine` / `RoundingPolicyEngine`, `InvoiceRoundOffResult`) implementing **Contexts 1, 2, 3, 4, 6, 7, and 8**.
 - **M2.2.3:** Context 5 multi-item freight and landed-cost allocation (`ILandedCostAllocator` / `LargestRemainderLandedCostAllocator`) using exact rational `BigInteger.DivRem` Hamilton largest-remainder allocation with exact `0`-tick conservation ($\sum \text{allocated} = \text{total\_charge}$). *(All 8 rounding contexts are now implemented and tested.)*
+- **M2.2.4:** Pure GST calculation engine (`IGstCalculationEngine` / `GstCalculationEngine`, `VoucherGstCalculationRequest`) covering actual tax, MRP deemed tax, inclusive/exclusive pricing, additional charges, composition-scheme rules, RCM statutory totals, and UTGST v1 jurisdiction guards.
+- **M2.2.5:** Pure Net AR/AP settlement calculator and 7-state integer-tick settlement classifier (`ISettlementCalculationEngine` / `SettlementCalculationEngine`, `PaymentAllocationContracts`) covering Statutory Gross vs. Net Party Amount separation, voucher-level settlement classification (`DEC-M225-01..03`), payment-level cash/discount/write-off allocation and unallocated advance evaluation, and normal-side-aware party balance standing (`§6.1`).
 
 **Still planned:**
-- GST orchestration and statutory calculation workflows.
-- Net AR/AP settlement calculator.
-- Seven-state payment classification.
-- FIFO valuation engine.
-- TDS/TCS evaluation engine.
-- Dapper persistence type handlers and later persistence/UI workflows.
+- FIFO valuation engine (M2.2.6).
+- Event-date TDS/TCS statutory evaluation engine (M2.2.7).
+- Dapper persistence type handlers and later persistence/UI workflows (M3+).
 
 ---
 
