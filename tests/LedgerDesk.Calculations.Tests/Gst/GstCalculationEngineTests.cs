@@ -280,6 +280,24 @@ public sealed class GstCalculationEngineTests
             RoundingPolicy: RoundingPolicySnapshot.DefaultInr,
             PlaceOfSupplyStateCode: utCode)));
 
+        // Taxable IntraState charge (even with Exempt line) in UT-without-legislature MUST also throw NotSupportedException
+        Assert.Throws<NotSupportedException>(() => _engine.CalculateVoucher(new(
+            VoucherType.Sale,
+            GstRegistrationType.Regular,
+            SupplyClassification.IntraState,
+            IsReverseCharge: false,
+            Lines:
+            [
+                new TaxableLineInput(1, ItemType.Goods, Quantity.FromPositiveDecimal(1m, 0), Money.FromDecimalExact(100m),
+                    false, TaxCalculationMode.ActualTax, GstRateSpecification.NonTaxable(GstTaxType.Exempt), ItcEligibility.NotApplicable)
+            ],
+            Charges:
+            [
+                new VoucherChargeInput("FREIGHT", Money.FromDecimalExact(50m), false, Gst18, ChargeCostTreatment.Revenue, ItcEligibility.NotApplicable)
+            ],
+            RoundingPolicy: RoundingPolicySnapshot.DefaultInr,
+            PlaceOfSupplyStateCode: $" {utCode} ")));
+
         // Inter-State IGST involving that UT state code MUST succeed
         VoucherTaxSummaryResult interState = _engine.CalculateVoucher(new(
             VoucherType.Sale,
@@ -504,6 +522,7 @@ public sealed class GstCalculationEngineTests
             ],
             Charges: [],
             RoundingPolicy: policy,
+            PlaceOfSupplyStateCode: "29",
             HasVoucherLumpSumDiscount: true));
     }
 
@@ -524,28 +543,28 @@ public sealed class GstCalculationEngineTests
         // Composition & Unregistered outward Sale with GST -> REJECTED
         Assert.Throws<InvalidOperationException>(() => _engine.CalculateVoucher(new(
             VoucherType.Sale, GstRegistrationType.Composition, SupplyClassification.IntraState,
-            false, [gstLine], [], RoundingPolicySnapshot.DefaultInr)));
+            false, [gstLine], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27")));
         Assert.Throws<InvalidOperationException>(() => _engine.CalculateVoucher(new(
             VoucherType.Sale, GstRegistrationType.Unregistered, SupplyClassification.IntraState,
-            false, [gstLine], [], RoundingPolicySnapshot.DefaultInr)));
+            false, [gstLine], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27")));
 
         // Composition outward Sale with NonGst -> SUCCEEDS
         VoucherTaxSummaryResult compSale = _engine.CalculateVoucher(new(
             VoucherType.Sale, GstRegistrationType.Composition, SupplyClassification.IntraState,
-            false, [nonGstLine], [], RoundingPolicySnapshot.DefaultInr));
+            false, [nonGstLine], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27"));
         Assert.Equal(TaxAmount.Zero, compSale.TotalTax);
         Assert.Equal(Money.FromDecimalExact(1_000m), compSale.GrandTotal);
 
         // DEC-M224-04 Option A: Composition SalesReturn referencing an earlier Regular sale with GST -> ALLOWED
         VoucherTaxSummaryResult compReturn = _engine.CalculateVoucher(new(
             VoucherType.SalesReturn, GstRegistrationType.Composition, SupplyClassification.IntraState,
-            false, [gstLine], [], RoundingPolicySnapshot.DefaultInr));
+            false, [gstLine], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27"));
         Assert.Equal(Money.FromDecimalExact(180m), compReturn.TotalTax.TotalTax);
 
         // Composition inward Purchase with RCM -> ALLOWED
         VoucherTaxSummaryResult compPurRcm = _engine.CalculateVoucher(new(
             VoucherType.Purchase, GstRegistrationType.Composition, SupplyClassification.InterState,
-            IsReverseCharge: true, [gstLine], [], RoundingPolicySnapshot.DefaultInr));
+            IsReverseCharge: true, [gstLine], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "29"));
         Assert.True(compPurRcm.IsReverseCharge);
         Assert.Equal(Money.FromDecimalExact(180m), compPurRcm.TotalTax.Igst);
     }
@@ -559,26 +578,26 @@ public sealed class GstCalculationEngineTests
 
         // DEC-M224-05: RCM rejected on Sale & SalesReturn; allowed on Purchase, PurchaseReturn, Expense
         Assert.Throws<ArgumentException>(() => new VoucherGstCalculationRequest(
-            VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.InterState, true, [line1], [], RoundingPolicySnapshot.DefaultInr));
+            VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.InterState, true, [line1], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "29"));
         Assert.Throws<ArgumentException>(() => new VoucherGstCalculationRequest(
-            VoucherType.SalesReturn, GstRegistrationType.Regular, SupplyClassification.InterState, true, [line1], [], RoundingPolicySnapshot.DefaultInr));
+            VoucherType.SalesReturn, GstRegistrationType.Regular, SupplyClassification.InterState, true, [line1], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "29"));
 
         foreach (VoucherType inwardType in new[] { VoucherType.Purchase, VoucherType.PurchaseReturn, VoucherType.Expense })
         {
             VoucherTaxSummaryResult rcmRes = _engine.CalculateVoucher(new(
-                inwardType, GstRegistrationType.Regular, SupplyClassification.InterState, true, [line1], [], RoundingPolicySnapshot.DefaultInr));
+                inwardType, GstRegistrationType.Regular, SupplyClassification.InterState, true, [line1], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "29"));
             Assert.True(rcmRes.IsReverseCharge);
         }
 
         // UIN rejected as CompanyRegistrationType
         Assert.Throws<ArgumentOutOfRangeException>(() => new VoucherGstCalculationRequest(
-            VoucherType.Sale, GstRegistrationType.Uin, SupplyClassification.IntraState, false, [line1], [], RoundingPolicySnapshot.DefaultInr));
+            VoucherType.Sale, GstRegistrationType.Uin, SupplyClassification.IntraState, false, [line1], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27"));
 
         // Duplicate LineNumber & empty lines rejected
         Assert.Throws<ArgumentException>(() => new VoucherGstCalculationRequest(
-            VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.IntraState, false, [line1, line1], [], RoundingPolicySnapshot.DefaultInr));
+            VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.IntraState, false, [line1, line1], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27"));
         Assert.Throws<ArgumentException>(() => new VoucherGstCalculationRequest(
-            VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.IntraState, false, [], [], RoundingPolicySnapshot.DefaultInr));
+            VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.IntraState, false, [], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27"));
 
         // Explicit discount == gross allowed; > gross rejected
         TaxableLineResult fullDisc = _engine.CalculateLine(
@@ -618,6 +637,43 @@ public sealed class GstCalculationEngineTests
             VoucherType.Sale, GstRegistrationType.Regular, SupplyClassification.IntraState, false, [line1], [], RoundingPolicySnapshot.DefaultInr, PlaceOfSupplyStateCode: "27");
         Assert.Equal(req1, req2);
         Assert.Equal(req1.GetHashCode(), req2.GetHashCode());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("\t\r\n")]
+    public void PlaceOfSupplyStateCode_IsMandatory_RejectsMissingEmptyAndWhitespace(string? invalidStateCode)
+    {
+        TaxableLineInput gstLine = new(
+            1, ItemType.Goods, Quantity.FromPositiveDecimal(1m, 0), Money.FromDecimalExact(100m),
+            false, TaxCalculationMode.ActualTax, Gst18, ItcEligibility.NotApplicable);
+
+        if (invalidStateCode is null)
+        {
+            Assert.Throws<ArgumentNullException>(() => new VoucherGstCalculationRequest(
+                VoucherType.Sale,
+                GstRegistrationType.Regular,
+                SupplyClassification.IntraState,
+                IsReverseCharge: false,
+                Lines: [gstLine],
+                Charges: [],
+                RoundingPolicy: RoundingPolicySnapshot.DefaultInr,
+                PlaceOfSupplyStateCode: invalidStateCode!));
+        }
+        else
+        {
+            Assert.Throws<ArgumentException>(() => new VoucherGstCalculationRequest(
+                VoucherType.Sale,
+                GstRegistrationType.Regular,
+                SupplyClassification.IntraState,
+                IsReverseCharge: false,
+                Lines: [gstLine],
+                Charges: [],
+                RoundingPolicy: RoundingPolicySnapshot.DefaultInr,
+                PlaceOfSupplyStateCode: invalidStateCode));
+        }
     }
 }
 

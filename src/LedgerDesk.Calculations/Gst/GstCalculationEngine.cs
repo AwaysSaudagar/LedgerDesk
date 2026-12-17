@@ -427,10 +427,12 @@ public sealed class GstCalculationEngine : IGstCalculationEngine
 
     private void ValidateUtgstJurisdictionLimitation(VoucherGstCalculationRequest request)
     {
-        // DEC-M224-01: Never silently map UTGST to SGST for the 5 UTs without legislature (04, 26, 31, 35, 38).
+        // DEC-M224-01: Mandatory PlaceOfSupplyStateCode prevents bypassing UTGST checks.
+        // Never silently map UTGST to SGST for the 5 UTs without legislature (04, 26, 31, 35, 38).
+        string posStateCode = Guard.NotNullOrWhiteSpace(request.PlaceOfSupplyStateCode, nameof(request.PlaceOfSupplyStateCode)).Trim();
+
         if (request.SupplyClassification != SupplyClassification.IntraState
-            || string.IsNullOrEmpty(request.PlaceOfSupplyStateCode)
-            || !IsUtgstOnlyJurisdiction(request.PlaceOfSupplyStateCode))
+            || !IsUtgstOnlyJurisdiction(posStateCode))
         {
             return;
         }
@@ -441,7 +443,7 @@ public sealed class GstCalculationEngine : IGstCalculationEngine
         if (hasTaxableGst)
         {
             throw new NotSupportedException(
-                $"Taxable intra-state supplies in Union Territory state code '{request.PlaceOfSupplyStateCode}' require UTGST, which is an explicit v1 limitation (DEC-M224-01). Inter-state IGST and non-taxable supplies remain supported.");
+                $"Taxable intra-state supplies in Union Territory state code '{posStateCode}' require UTGST, which is an explicit v1 limitation (DEC-M224-01). Inter-state IGST and non-taxable supplies remain supported.");
         }
     }
 

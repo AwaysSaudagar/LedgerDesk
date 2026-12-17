@@ -14,8 +14,13 @@
 ## 1. Core GST Calculation Engine (`TAX-RULE-01`)
 
 ### 1.1 Place-of-Supply & Intra-State vs. Inter-State Determination
+- **Mandatory Place-of-Supply State Code:** Every voucher GST calculation request (`VoucherGstCalculationRequest.PlaceOfSupplyStateCode`) MUST supply a non-null, non-empty, non-whitespace GST state code so jurisdiction validation cannot be bypassed.
 - **Intra-State Supply (`is_inter_state = 0`):** Company `state_code == voucher.place_of_supply_code` → levies **CGST + SGST** plus Cess (supported for all 28 Indian States and the 3 Union Territories with legislature: Jammu & Kashmir `01`, Delhi `07`, Puducherry `34`).
-- **v1 UTGST Limitation (`DEC-M224-01`):** Explicit UTGST columns and accounts are deferred beyond v1. `GstCalculationEngine` **never silently maps UTGST to SGST**; taxable `IntraState` supplies in the five Union Territories without legislature (`04` Chandigarh, `26` Dadra & Nagar Haveli and Daman & Diu, `31` Lakshadweep, `35` Andaman & Nicobar Islands, `38` Ladakh) are explicitly rejected (`NotSupportedException`), while **inter-state IGST** and **non-taxable (`Exempt`/`NilRated`/`NonGst`)** supplies remain supported.
+- **v1 UTGST Limitation (`DEC-M224-01`):** Explicit UTGST columns, value-object fields, and ledger accounts are deferred beyond v1.
+  - **Restricted UTGST-Only Jurisdiction Codes (5 Union Territories without legislature):** `04` (Chandigarh), `26` (Dadra & Nagar Haveli and Daman & Diu), `31` (Lakshadweep), `35` (Andaman & Nicobar Islands), and `38` (Ladakh).
+  - **No Automatic UTGST-to-SGST Substitution:** `GstCalculationEngine` **never** silently maps UTGST to SGST.
+  - **Mandatory v1 Rejection:** Taxable `IntraState` vouchers (lines or charges with `TaxType = GST` and non-zero rate) for any of the five restricted codes (`04`, `26`, `31`, `35`, `38`) are explicitly rejected (`NotSupportedException`).
+  - **Supported Supplies:** **Inter-state IGST** (`SupplyClassification = InterState`) involving those five jurisdiction codes and **non-taxable (`Exempt`/`NilRated`/`ZeroRated`/`NonGst`)** supplies remain supported.
 - **Inter-State Supply (`is_inter_state = 1`):** Company `state_code != voucher.place_of_supply_code` → levies **IGST** plus Cess.
 - Every `tax_rates` row enforces via DB `CHECK` that for `tax_type = 'GST'`, `cgst_percentage_scaled + sgst_percentage_scaled = tax_percentage_scaled` and `igst_percentage_scaled = tax_percentage_scaled`; for `ZeroRated`, `NilRated`, `Exempt`, and `NonGst`, all GST percentage columns must equal `0`.
 
@@ -53,7 +58,10 @@ Explicit item-level opt-in (`items.tax_calculation_mode = 'MrpDeemedTax'`, persi
 ## 3. Purchase Reverse Charge (RCM) & ITC Eligibility (`TAX-RULE-03`)
 
 - Every purchase line and charge records `itc_eligibility` (`EligibleInputs`, `EligibleServices`, `EligibleCapitalGoods`, `Ineligible17_5`, `IneligibleOther`, `NotApplicable`).
-- Under Reverse Charge (`is_reverse_charge = 1`, permitted in v1 only on inward `Purchase`, `PurchaseReturn`, and `Expense` vouchers per `DEC-M224-05`), `GstCalculationEngine` outputs the statutory gross value including RCM GST in `VoucherTaxSummaryResult.GrandTotal` with `IsReverseCharge = true` (e.g., `TST-RCM-PUR-01`: `GrandTotal = ₹5,900`, `TotalTax.Igst = ₹900`). Downstream Net AR/AP calculation (M2.2.5) and GL posting (M4) exclude `TotalTax` from `vouchers.net_party_amount_money_scaled` (supplier is paid taxable + charges + round-off - TDS only = `₹5,000`), crediting `Output RCM GST Liability` and debiting either `Input GST (RCM)` (if eligible) or inventory/expense (if `Ineligible17_5` / `IneligibleOther`). See [accounting-and-fifo-spec.md §3.2](./accounting-and-fifo-spec.md).
+- **Reverse Charge (`is_reverse_charge = 1`, permitted in v1 only on inward `Purchase`, `PurchaseReturn`, and `Expense` vouchers per `DEC-M224-05`) — Explicit Calculation vs. Settlement vs. GL Separation:**
+  - **M2.2.4 Statutory GST Grand Total (`VoucherTaxSummaryResult.GrandTotal`):** Includes the statutory RCM GST liability with `IsReverseCharge = true` (e.g., `TST-RCM-PUR-01`: `TotalTaxableAmount = ₹5,000`, `TotalTax.Igst = ₹900`, `GrandTotal = ₹5,900`).
+  - **M2.2.5 Supplier Net AP (`vouchers.net_party_amount_money_scaled`):** Excludes RCM GST — the supplier is owed only `taxable + charges + round-off - TDS` (`₹5,000`), never the RCM tax payable to the Government.
+  - **Future GL Implementation (M4):** Accounts for RCM GST separately as an output liability (`Cr Output RCM GST Liability = ₹900`), while debiting `Input GST (RCM)` when ITC-eligible (`EligibleInputs`/`EligibleServices`/`EligibleCapitalGoods`) or capitalizing/expensing the RCM tax when ineligible (`Ineligible17_5`/`IneligibleOther`). See [accounting-and-fifo-spec.md §3.2](./accounting-and-fifo-spec.md).
 
 ---
 

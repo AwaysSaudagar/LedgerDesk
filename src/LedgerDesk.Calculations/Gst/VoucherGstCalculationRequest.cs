@@ -19,8 +19,8 @@ public sealed record VoucherGstCalculationRequest
         IReadOnlyList<TaxableLineInput> Lines,
         IReadOnlyList<VoucherChargeInput> Charges,
         RoundingPolicySnapshot RoundingPolicy,
-        bool HasVoucherLumpSumDiscount = false,
-        string? PlaceOfSupplyStateCode = null)
+        string PlaceOfSupplyStateCode,
+        bool HasVoucherLumpSumDiscount = false)
     {
         if (!Enum.IsDefined(VoucherType))
         {
@@ -97,11 +97,8 @@ public sealed record VoucherGstCalculationRequest
             chargeCopy.Add(Guard.NotNull(charge));
         }
 
-        string? normalizedPos = null;
-        if (PlaceOfSupplyStateCode is not null)
-        {
-            normalizedPos = Guard.NotNullOrWhiteSpace(PlaceOfSupplyStateCode, nameof(PlaceOfSupplyStateCode)).Trim();
-        }
+        // Mandatory PlaceOfSupplyStateCode ensures DEC-M224-01 UTGST jurisdiction checks can never be bypassed.
+        string normalizedPos = Guard.NotNullOrWhiteSpace(PlaceOfSupplyStateCode, nameof(PlaceOfSupplyStateCode)).Trim();
 
         this.VoucherType = VoucherType;
         this.CompanyRegistrationType = CompanyRegistrationType;
@@ -110,8 +107,8 @@ public sealed record VoucherGstCalculationRequest
         this.Lines = new ReadOnlyCollection<TaxableLineInput>(lineCopy);
         this.Charges = new ReadOnlyCollection<VoucherChargeInput>(chargeCopy);
         this.RoundingPolicy = RoundingPolicy;
-        this.HasVoucherLumpSumDiscount = HasVoucherLumpSumDiscount;
         this.PlaceOfSupplyStateCode = normalizedPos;
+        this.HasVoucherLumpSumDiscount = HasVoucherLumpSumDiscount;
     }
 
     public VoucherType VoucherType { get; }
@@ -128,9 +125,9 @@ public sealed record VoucherGstCalculationRequest
 
     public RoundingPolicySnapshot RoundingPolicy { get; }
 
-    public bool HasVoucherLumpSumDiscount { get; }
+    public string PlaceOfSupplyStateCode { get; }
 
-    public string? PlaceOfSupplyStateCode { get; }
+    public bool HasVoucherLumpSumDiscount { get; }
 
     public bool Equals(VoucherGstCalculationRequest? other)
     {
