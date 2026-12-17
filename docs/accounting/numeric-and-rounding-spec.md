@@ -85,9 +85,7 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 - **M2.1:** Domain numeric value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), canonical scales (`LedgerDeskConstants`), rounding primitives (`RoundingMode`, `NumericRounding`), and settlement tick tolerance (`Money.IsWithinTicks`, `0..10` ticks inclusive).
 - **M2.2.1:** Accounting domain enums (`LedgerDesk.Domain.Accounting`) and immutable calculation contracts (`RoundingPolicySnapshot` and GST, settlement, FIFO, and withholding input/result contracts).
 - **M2.2.2:** Centralized rounding engine (`IRoundingPolicyEngine` / `RoundingPolicyEngine`, `InvoiceRoundOffResult`) implementing **Contexts 1, 2, 3, 4, 6, 7, and 8**.
-
-**Reserved for M2.2.3:**
-- **Context 5:** Multi-item freight and landed-cost allocation using the largest-remainder algorithm, preserving exact storage-tick conservation ($\sum \text{allocated} = \text{total\_charge}$).
+- **M2.2.3:** Context 5 multi-item freight and landed-cost allocation (`ILandedCostAllocator` / `LargestRemainderLandedCostAllocator`) using exact rational `BigInteger.DivRem` Hamilton largest-remainder allocation with exact `0`-tick conservation ($\sum \text{allocated} = \text{total\_charge}$). *(All 8 rounding contexts are now implemented and tested.)*
 
 **Still planned:**
 - GST orchestration and statutory calculation workflows.
