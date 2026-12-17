@@ -79,7 +79,7 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 > [!NOTE]
 > `RoundingMode.AwayFromZero` is the default v1 commercial invoicing convention, NOT an unchangeable assumption of statutory law. All rounding helpers and value-object rounding methods accept an explicit `RoundingMode` (`AwayFromZero`, `ToEven`, `Floor`, or `Ceiling`) so alternative policies can be selected cleanly where required.
 >
-> **Implementation Status Boundary:** As of Milestone 2.1, the centralized Domain numeric value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), `RoundingMode`, `NumericRounding`, canonical scale constants, and `Money.IsWithinTicks` (`0..10` ticks) are **implemented and tested**. The full eight-context voucher rounding policy engine, largest-remainder freight allocator, Net AR/AP settlement calculator, 7-state payment classifier (§5–§6), and Dapper type handlers remain **planned for Milestones 2.2–4**.
+> **Implementation Status Boundary:** As of Milestone 2.2.2, the centralized Domain numeric value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), `RoundingMode`, `NumericRounding`, canonical scale constants, `Money.IsWithinTicks` (`0..10` ticks), `RoundingPolicySnapshot`, and `RoundingPolicyEngine` (Contexts 1, 2, 3, 4, 6, 7, and 8) are **implemented and tested**. Context 5 (multi-item largest-remainder freight/landed-cost allocation) is **reserved for Milestone 2.2.3**, and the full GST/FIFO/TDS/TCS engines, Net AR/AP settlement calculator, 7-state payment classifier (§5–§6), and Dapper type handlers remain **planned for Milestones 2.2.3–M4**.
 
 ---
 
