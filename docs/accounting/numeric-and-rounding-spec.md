@@ -78,8 +78,24 @@ Every rounding stage has an explicit, centralized policy. The active rounding po
 
 > [!NOTE]
 > `RoundingMode.AwayFromZero` is the default v1 commercial invoicing convention, NOT an unchangeable assumption of statutory law. All rounding helpers and value-object rounding methods accept an explicit `RoundingMode` (`AwayFromZero`, `ToEven`, `Floor`, or `Ceiling`) so alternative policies can be selected cleanly where required.
->
-> **Implementation Status Boundary:** As of Milestone 2.2.2, the centralized Domain numeric value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), `RoundingMode`, `NumericRounding`, canonical scale constants, `Money.IsWithinTicks` (`0..10` ticks), `RoundingPolicySnapshot`, and `RoundingPolicyEngine` (Contexts 1, 2, 3, 4, 6, 7, and 8) are **implemented and tested**. Context 5 (multi-item largest-remainder freight/landed-cost allocation) is **reserved for Milestone 2.2.3**, and the full GST/FIFO/TDS/TCS engines, Net AR/AP settlement calculator, 7-state payment classifier (§5–§6), and Dapper type handlers remain **planned for Milestones 2.2.3–M4**.
+
+### 4.1 Implementation Status Boundary
+
+**Implemented and tested:**
+- **M2.1:** Domain numeric value objects (`Money`, `Quantity`, `PercentageRate`, `TaxAmount`), canonical scales (`LedgerDeskConstants`), rounding primitives (`RoundingMode`, `NumericRounding`), and settlement tick tolerance (`Money.IsWithinTicks`, `0..10` ticks inclusive).
+- **M2.2.1:** Accounting domain enums (`LedgerDesk.Domain.Accounting`) and immutable calculation contracts (`RoundingPolicySnapshot` and GST, settlement, FIFO, and withholding input/result contracts).
+- **M2.2.2:** Centralized rounding engine (`IRoundingPolicyEngine` / `RoundingPolicyEngine`, `InvoiceRoundOffResult`) implementing **Contexts 1, 2, 3, 4, 6, 7, and 8**.
+
+**Reserved for M2.2.3:**
+- **Context 5:** Multi-item freight and landed-cost allocation using the largest-remainder algorithm, preserving exact storage-tick conservation ($\sum \text{allocated} = \text{total\_charge}$).
+
+**Still planned:**
+- GST orchestration and statutory calculation workflows.
+- Net AR/AP settlement calculator.
+- Seven-state payment classification.
+- FIFO valuation engine.
+- TDS/TCS evaluation engine.
+- Dapper persistence type handlers and later persistence/UI workflows.
 
 ---
 
