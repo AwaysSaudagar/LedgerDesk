@@ -139,6 +139,26 @@ Let $N = \text{net\_party\_amount\_money\_scaled}$, $A = \sum(\text{allocated} +
 | 3 | **Partial** | $N > 0$ and $0 < A < N$ | `cached_payment_status = 'Partial'`, `cached_balance_money_scaled = B` |
 | 4 | **Paid** | $N > 0$ and $A = N$ ($B = 0$) | `cached_payment_status = 'Paid'`, `cached_balance_money_scaled = 0` |
 | 5 | **Overpayment (Advance)** | Payment amount $P > \sum \text{allocated}$ | Allocation to each voucher is capped at remaining balance $B$; excess $P - \sum \text{allocated} > 0$ is explicitly preserved in `payments.cached_unallocated_money_scaled` as Party Advance — **never silently dropped** |
-| 6 | **Credit Balance (Returns / Advances)** | Net party AR $< 0$ or net party AP $< 0$ | Surfaced explicitly as Customer Credit Advance / Supplier Debit Advance on Party Statement & Balance Sheet |
+| 6 | **Credit Balance (Returns / Advances)** | Party signed net balance lies on the opposite side of the party's normal account balance (Customer Credit $< 0$; Supplier Debit $> 0$) | Surfaced explicitly as Customer Credit Advance / Supplier Debit Advance on Party Statement & Balance Sheet |
 | 7 | **Reversed / Cancelled** | Voucher `status IN ('Reversed', 'Cancelled')` or Payment reversed | Linked `payment_allocations` marked `is_reversed = 1`, voucher balances recomputed from remaining active allocations, reversed voucher marked `cached_payment_status = 'Reversed'` |
+
+### 6.1 Normal-Side-Aware Party Balance Rule & Scope Separation
+
+Settlement classification operates across **three distinct scopes** that must never be conflated:
+
+1. **Voucher-Level Classification (`ZeroValue`, `Unpaid`, `Partial`, `Paid`, `Reversed`):** Determined solely from a single voucher's `net_party_amount_money_scaled`, its active non-reversed allocations (`allocated + discount + write_off`), and its lifecycle status. Draft and Validated vouchers are excluded from settlement classification. Reversed or Cancelled vouchers must have zero active allocations. Dust residuals within `0..10` ticks keep the voucher `Partial` until closed by an explicit `write_off_money_scaled` entry.
+2. **Payment-Level Classification (`OverpaymentAdvance`, `Paid`):** Determined from a payment document's actual cash/bank amount $P$ versus actual cash allocated $\sum \text{allocated}$ (settlement discounts and write-offs reduce voucher balances without consuming cash). Excess $P - \sum \text{allocated} > 0$ is classified as `OverpaymentAdvance` (State 5); $P = \sum \text{allocated}$ is `Paid`.
+3. **Party-Level Aggregate Balance Classification (`OrdinaryReceivable`, `OrdinaryPayable`, `Zero`, `CustomerCreditAdvance`, `SupplierDebitAdvance`):** Evaluated using the standard accounting sign convention (**Debit `> 0`**, **Credit `< 0`**, **Zero `= 0`**) against the party's explicit normal balance side.
+
+| Party Account Role | Normal Side | Signed Net Balance | Party Balance Standing | State 6 (`CreditBalance`)? | Accounting Meaning |
+|---|---|---|---|---|---|
+| **Customer (AR)** | `Debit` (`+`) | `> 0` (Debit) | `OrdinaryReceivable` | **No** (`null`) | Ordinary Accounts Receivable owed by the customer; does not imply whether underlying invoices are `Unpaid` or `Partial`. |
+| **Customer (AR)** | `Debit` (`+`) | `= 0` (Zero) | `Zero` | **No** (`null`) | Zero net aggregate balance — defined as **`Zero`**, **never `Paid`** (offsetting invoices, returns, credit notes, or advances may net to zero without individual vouchers being settled). |
+| **Customer (AR)** | `Debit` (`+`) | `< 0` (Credit) | `CustomerCreditAdvance` | **Yes** (`CreditBalance`) | Opposite-side balance: Customer Credit Advance / unadjusted credit note liability. |
+| **Supplier (AP)** | `Credit` (`-`) | `< 0` (Credit) | `OrdinaryPayable` | **No** (`null`) | Ordinary Accounts Payable owed to the supplier (e.g., `-₹753.00 Cr` is ordinary AP, never State 6); does not imply whether underlying bills are `Unpaid` or `Partial`. |
+| **Supplier (AP)** | `Credit` (`-`) | `= 0` (Zero) | `Zero` | **No** (`null`) | Zero net aggregate balance — defined as **`Zero`**, **never `Paid`** (offsetting bills, purchase returns, debit notes, or advances may net to zero without individual vouchers being settled). |
+| **Supplier (AP)** | `Credit` (`-`) | `> 0` (Debit) | `SupplierDebitAdvance` | **Yes** (`CreditBalance`) | Opposite-side balance: Supplier Debit Advance / unadjusted debit note asset. |
+
+> [!IMPORTANT]
+> An aggregate party balance of `0` MUST be reported as **`Zero`**, never as voucher status `Paid`, and an ordinary AR/AP balance MUST NOT be mapped to voucher statuses `Unpaid` or `Partial`. State 6 (`CreditBalance`) is emitted **only** when a party's signed aggregate balance is on the opposite side of its normal account balance (`Customer Credit < 0` or `Supplier Debit > 0`).
 
