@@ -2,7 +2,7 @@
 ## Pure Event-Date TDS/TCS Statutory Evaluation Engine
 
 **Document ID:** `IMPL-P8-M2.2.7`
-**Status:** Initial Implementation Committed & Manually Pushed by Product Owner (`d0512e01eda1b241cb087179570c693172df19bb`); Corrective Review Patch Applied Locally (Pending Product Owner Acceptance & Manual Push)
+**Status:** Accepted by Product Owner (Code Review Passed; Subject to Continuing `TAX-GATE-01` / CA Review Requirement) — Initial Implementation Manually Pushed in `d0512e01eda1b241cb087179570c693172df19bb`; `AggregationPeriod` Corrective Patch Manually Pushed in `dcd740d241ca4035bd129890a5b6fc4ce1cbb417`
 **Target Framework:** `.NET 10` (`net10.0` / `net10.0-windows`)
 **Authoritative References:** [tax-and-statutory-spec.md](../accounting/tax-and-statutory-spec.md) (`§4–§5`, `§7`), [numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md) (`§4.1`), [company-schema.sql](../database/company-schema.sql) (`TAX-01`–`TAX-06`, unmodified), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md) (`TST-TDS-*`, `TST-TCS-*`, `TST-WHT-MULTI-ALLOC`), [ADR-001](../decisions/ADR-001-v1-scope-and-po-decisions.md) (`PO-3`), [ADR-002](../decisions/ADR-002-architecture-and-toolchain.md)
 
@@ -57,6 +57,6 @@ All M2.2.7 changes fall strictly within the authorized six-file allowlist:
 
 - **Deviations / Skipped Tests:** None (`0` skipped tests; `0` deviations from the approved preflight plan and final two-point resolution).
 - **Protected Boundaries:** Zero changes to M2.2.1 contracts, Domain enums, completed M2.1–M2.2.6 code, SQLite schemas, `.csproj`, `.sln`, NuGet dependencies, WPF UI, or `C:\REA-Workspace\Vyapar`.
-- **Git Policy:** The initial M2.2.7 implementation was committed and manually pushed by the Product Owner in `d0512e01eda1b241cb087179570c693172df19bb` (Antigravity did not perform the commit or push). This corrective review patch (`AggregationPeriod` fail-closed validation, regression tests, and report synchronization) remains uncommitted in the local working tree pending Product Owner review and manual push.
-- **Pure Calculation Layer Complete (M2.1–M2.2.7):** Pending Product Owner acceptance of M2.2.7, the next implementation milestone is **Milestone 3 (Persistence, SQLite Migrations, `WorkspacePathGuard`, Dapper Type Handlers, and `.abak` Backup/Restore)**.
+- **Git Policy:** The initial M2.2.7 implementation was committed and manually pushed by the Product Owner in `d0512e01eda1b241cb087179570c693172df19bb`, and the `AggregationPeriod` corrective review patch was committed and manually pushed by the Product Owner in `dcd740d241ca4035bd129890a5b6fc4ce1cbb417`. Antigravity did not commit or push either change (nor this final report synchronization).
+- **Pure Calculation Layer Complete & Accepted (M2.1–M2.2.7):** M2.2.7 has passed Product Owner code review and is accepted, subject to the continuing `TAX-GATE-01` / external CA review requirement (`UQ-TAX-01`–`UQ-TAX-06`). The next implementation milestone is **Milestone 3 (Persistence, SQLite Migrations, `WorkspacePathGuard`, Dapper Type Handlers, and `.abak` Backup/Restore)**.
 
