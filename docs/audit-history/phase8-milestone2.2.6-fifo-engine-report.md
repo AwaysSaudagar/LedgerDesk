@@ -2,7 +2,7 @@
 ## Pure FIFO Inventory Costing & Lot Allocation Engine
 
 **Document ID:** `IMPL-P8-M2.2.6`  
-**Status:** Implemented & Verified (Pending Product Owner Review; Uncommitted Working Tree)  
+**Status:** Implemented, Verified & Committed (`f1407e8e82caa63f507661f95f5b53fa4f182030`; Awaiting Product Owner Acceptance)
 **Target Framework:** `.NET 10` (`net10.0` / `net10.0-windows`)  
 **Authoritative References:** [accounting-and-fifo-spec.md](../accounting/accounting-and-fifo-spec.md) (`§3.2–§3.3`, `§4.1–§4.6`), [numeric-and-rounding-spec.md](../accounting/numeric-and-rounding-spec.md) (`§1–§2.3`, `§4.1`), [company-schema.sql](../database/company-schema.sql) (`DB-02`, unmodified), [authoritative-test-fixtures.md](../testing/authoritative-test-fixtures.md) (`TST-PUR-01`, `TST-PUR-01B`, `TST-STK-01`, `TST-DB02-04..09`), [ADR-001](../decisions/ADR-001-v1-scope-and-po-decisions.md), [ADR-002](../decisions/ADR-002-architecture-and-toolchain.md)
 
@@ -21,7 +21,7 @@ All M2.2.6 edits fall strictly inside the authorized six-file allowlist:
 | 5 | `docs/accounting/numeric-and-rounding-spec.md` | Modified | Updated `§4.1` Implementation Status Boundary only (after successful build and tests) to record M2.2.6 as implemented and tested. |
 | 6 | `docs/audit-history/phase8-milestone2.2.6-fifo-engine-report.md` | Created | This implementation and verification report. |
 
-*Verified via `git status --short -uall`:* Only the exact six M2.2.6 allowlisted files appear in the working tree (`M docs/accounting/numeric-and-rounding-spec.md` + 5 untracked M2.2.6 files). Zero files outside the allowlist were created or modified.
+*Verified prior to commit via `git status --short -uall` and committed in `f1407e8e82caa63f507661f95f5b53fa4f182030`:* Only the exact six M2.2.6 allowlisted files were included (`M docs/accounting/numeric-and-rounding-spec.md` + 5 new M2.2.6 files). Zero files outside the allowlist were created or modified.
 
 ---
 
@@ -96,5 +96,5 @@ Existing M2.2.1 records in `src/LedgerDesk.Calculations/Contracts/FifoCalculatio
 - **Deviations / Skipped Tests:** None (`0` skipped tests, `0` deviations from the approved final amended preflight plan).
 - **Schema / Project / Dependency Integrity:** Confirmed zero changes to `company-schema.sql`, `registry-schema.sql`, `.csproj`, `.sln`, `global.json`, `Directory.Build.props`, NuGet packages, M2.2.1 contracts, or Domain enums.
 - **Clean-Room Policy:** Confirmed `C:\REA-Workspace\Vyapar` was neither accessed nor modified.
-- **Git Policy:** Working tree left uncommitted; zero commits, pushes, staging, or branch operations performed.
+- **Git Policy:** The M2.2.6 implementation was committed in `f1407e8e82caa63f507661f95f5b53fa4f182030` (preserved unamended; no push performed).
 - **Next Milestone:** Pending Product Owner review of M2.2.5 and M2.2.6, proceed to **M2.2.7 — Pure Event-Date TDS/TCS Statutory Evaluation Engine** (read-only preflight plan first, using Draft test fixtures only per `TAX-GATE-01`).
