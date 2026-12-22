@@ -663,6 +663,7 @@ public sealed class WithholdingCalculationEngineTests
         WithholdingRuleSnapshot excessRule = CreateSyntheticRule(
             ruleCode: "SYN_194Q_GUARD",
             thresholdType: WithholdingThresholdType.AnnualAggregate,
+            aggregationPeriod: WithholdingAggregationPeriod.FinancialYear,
             aggregateThreshold: M(5_000_000m),
             calculationBase: WithholdingCalculationBase.ExcessOverThreshold,
             ratePercent: 0.1m);
@@ -892,6 +893,89 @@ public sealed class WithholdingCalculationEngineTests
 
         // Checked Int64 overflow in RoundWithholdingTax when decimal exceeds Money.MaxValue.
         Assert.Throws<OverflowException>(() => _engine.RoundWithholdingTax(1_000_000_000_000_000m, WithholdingRoundingMethod.NearestRupee));
+    }
+
+    // =========================================================================
+    // 7. Fail-Closed ThresholdType / AggregationPeriod Validation
+    // =========================================================================
+
+    [Theory]
+    [InlineData(WithholdingThresholdType.None, WithholdingAggregationPeriod.None)]
+    [InlineData(WithholdingThresholdType.SingleTransaction, WithholdingAggregationPeriod.PerTransaction)]
+    [InlineData(WithholdingThresholdType.AnnualAggregate, WithholdingAggregationPeriod.FinancialYear)]
+    [InlineData(WithholdingThresholdType.SingleOrAnnualAggregate, WithholdingAggregationPeriod.FinancialYear)]
+    public void ThresholdTypeAndAggregationPeriod_ValidCombinations_AreAcceptedInResolveAndEvaluate(
+        WithholdingThresholdType thresholdType,
+        WithholdingAggregationPeriod aggregationPeriod)
+    {
+        WithholdingRuleSnapshot rule = CreateSyntheticRule(
+            ruleCode: "SYN_VALID_AGG",
+            thresholdType: thresholdType,
+            aggregationPeriod: aggregationPeriod,
+            singleThreshold: M(30_000m),
+            aggregateThreshold: M(100_000m),
+            ratePercent: 2m);
+
+        DateOnly dt = new(2026, 6, 15);
+        WithholdingPayerProfile payer = new(PartyEntityType.Company, PriorFyTurnoverBand.Above10Cr);
+        WithholdingPayeeProfile payee = new(PartyEntityType.Company, ResidencyStatus.Resident, PanStatus.Valid);
+
+        WithholdingRuleSnapshot resolved = _engine.ResolveApplicableRule(new WithholdingRuleSelectionRequest(
+            WithholdingTaxKind.Tds, "SyntheticContractor", dt, payer, payee, [rule]));
+        Assert.Equal(rule, resolved);
+
+        WithholdingEvaluationOutcome outcome = _engine.Evaluate(new WithholdingEvaluationRequest(
+            new WithholdingEvaluationInput(
+                WithholdingTaxKind.Tds, WithholdingSourceEventKind.VoucherCredit,
+                dt, dt, dt, null, M(120_000m), M(120_000m), Money.Zero, Money.Zero, PanStatus.Valid, rule),
+            new WithholdingFinancialYearContext(Fy2627Start, Fy2627End, Money.Zero, Money.Zero),
+            new WithholdingRecognitionUnit(WithholdingRecognitionUnitKind.Voucher, 9901L), 991L));
+
+        Assert.True(outcome.IsTriggerEventMatched);
+        Assert.True(outcome.RecognitionResult!.IsThresholdCrossed);
+        Assert.Equal(M(2_400m), outcome.RecognitionResult.WithholdingTaxAmount);
+    }
+
+    [Theory]
+    [InlineData(WithholdingThresholdType.None, WithholdingAggregationPeriod.PerTransaction)]
+    [InlineData(WithholdingThresholdType.None, WithholdingAggregationPeriod.FinancialYear)]
+    [InlineData(WithholdingThresholdType.SingleTransaction, WithholdingAggregationPeriod.None)]
+    [InlineData(WithholdingThresholdType.SingleTransaction, WithholdingAggregationPeriod.FinancialYear)]
+    [InlineData(WithholdingThresholdType.AnnualAggregate, WithholdingAggregationPeriod.None)]
+    [InlineData(WithholdingThresholdType.AnnualAggregate, WithholdingAggregationPeriod.PerTransaction)]
+    [InlineData(WithholdingThresholdType.SingleOrAnnualAggregate, WithholdingAggregationPeriod.None)]
+    [InlineData(WithholdingThresholdType.SingleOrAnnualAggregate, WithholdingAggregationPeriod.PerTransaction)]
+    public void ThresholdTypeAndAggregationPeriod_InvalidCombinations_AreRejectedInResolveAndEvaluate(
+        WithholdingThresholdType thresholdType,
+        WithholdingAggregationPeriod aggregationPeriod)
+    {
+        WithholdingRuleSnapshot invalidRule = CreateSyntheticRule(
+            ruleCode: "SYN_INVALID_AGG",
+            thresholdType: thresholdType,
+            aggregationPeriod: aggregationPeriod,
+            singleThreshold: M(30_000m),
+            aggregateThreshold: M(100_000m),
+            ratePercent: 2m);
+
+        DateOnly dt = new(2026, 6, 15);
+        WithholdingPayerProfile payer = new(PartyEntityType.Company, PriorFyTurnoverBand.Above10Cr);
+        WithholdingPayeeProfile payee = new(PartyEntityType.Company, ResidencyStatus.Resident, PanStatus.Valid);
+
+        InvalidOperationException resolveEx = Assert.Throws<InvalidOperationException>(() => _engine.ResolveApplicableRule(
+            new WithholdingRuleSelectionRequest(
+                WithholdingTaxKind.Tds, "SyntheticContractor", dt, payer, payee, [invalidRule])));
+        Assert.Contains(thresholdType.ToString(), resolveEx.Message, StringComparison.Ordinal);
+        Assert.Contains(aggregationPeriod.ToString(), resolveEx.Message, StringComparison.Ordinal);
+
+        InvalidOperationException evaluateEx = Assert.Throws<InvalidOperationException>(() => _engine.Evaluate(
+            new WithholdingEvaluationRequest(
+                new WithholdingEvaluationInput(
+                    WithholdingTaxKind.Tds, WithholdingSourceEventKind.VoucherCredit,
+                    dt, dt, dt, null, M(120_000m), M(120_000m), Money.Zero, Money.Zero, PanStatus.Valid, invalidRule),
+                new WithholdingFinancialYearContext(Fy2627Start, Fy2627End, Money.Zero, Money.Zero),
+                new WithholdingRecognitionUnit(WithholdingRecognitionUnitKind.Voucher, 9902L), 992L)));
+        Assert.Contains(thresholdType.ToString(), evaluateEx.Message, StringComparison.Ordinal);
+        Assert.Contains(aggregationPeriod.ToString(), evaluateEx.Message, StringComparison.Ordinal);
     }
 }
 

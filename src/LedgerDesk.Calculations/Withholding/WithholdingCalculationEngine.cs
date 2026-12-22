@@ -359,6 +359,9 @@ public sealed class WithholdingCalculationEngine : IWithholdingCalculationEngine
         // Stage 7: Surcharge / Cess fail-closed guard (DEC-M227-06).
         ValidateNoSurchargeOrCess(selectedRule);
 
+        // Stage 8: Fail-closed ThresholdType / AggregationPeriod compatibility validation.
+        ValidateAggregationPeriod(selectedRule);
+
         return selectedRule;
     }
 
@@ -393,6 +396,9 @@ public sealed class WithholdingCalculationEngine : IWithholdingCalculationEngine
 
         // DEC-M227-06: Fail closed on surcharge/cess flags.
         ValidateNoSurchargeOrCess(rule);
+
+        // Fail-closed ThresholdType / AggregationPeriod validation for directly supplied rules.
+        ValidateAggregationPeriod(rule);
 
         // Consistency check between FinancialYearContext and WithholdingEvaluationInput.
         if (fyContext.PriorFinancialYearAggregateBase != input.PriorFinancialYearAggregateBase)
@@ -811,6 +817,24 @@ public sealed class WithholdingCalculationEngine : IWithholdingCalculationEngine
         {
             throw new NotSupportedException(
                 $"Withholding rule '{rule.RuleCode}' has SurchargeApplicable={rule.SurchargeApplicable} / CessApplicable={rule.CessApplicable}; surcharge and cess calculations are not supported in M2.2.7 (DEC-M227-06).");
+        }
+    }
+
+    private static void ValidateAggregationPeriod(WithholdingRuleSnapshot rule)
+    {
+        WithholdingAggregationPeriod expectedPeriod = rule.ThresholdType switch
+        {
+            WithholdingThresholdType.None => WithholdingAggregationPeriod.None,
+            WithholdingThresholdType.SingleTransaction => WithholdingAggregationPeriod.PerTransaction,
+            WithholdingThresholdType.AnnualAggregate => WithholdingAggregationPeriod.FinancialYear,
+            WithholdingThresholdType.SingleOrAnnualAggregate => WithholdingAggregationPeriod.FinancialYear,
+            _ => throw new ArgumentOutOfRangeException(nameof(rule), rule.ThresholdType, "Unsupported withholding threshold type.")
+        };
+
+        if (rule.AggregationPeriod != expectedPeriod)
+        {
+            throw new InvalidOperationException(
+                $"Withholding rule '{rule.RuleCode}' (version {rule.RuleVersion}) has incompatible ThresholdType/AggregationPeriod: ThresholdType '{rule.ThresholdType}' requires AggregationPeriod '{expectedPeriod}', but rule specifies '{rule.AggregationPeriod}'.");
         }
     }
 
