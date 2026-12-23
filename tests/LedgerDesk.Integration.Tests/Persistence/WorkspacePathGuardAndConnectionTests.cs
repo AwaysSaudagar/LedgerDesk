@@ -203,6 +203,203 @@ public sealed class WorkspacePathGuardAndConnectionTests
     }
 
     [Fact]
+    public async Task WorkspacePathGuard_RejectsDanglingNtfsJunctionInWorkspaceAncestor()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        using TempWorkspaceScope scope = new();
+        string companiesDir = Path.Combine(scope.Root, "Companies");
+        Directory.CreateDirectory(companiesDir);
+
+        string ephemeralTarget = Path.Combine(scope.ExternalDirectory, "deleted-junction-target");
+        Directory.CreateDirectory(ephemeralTarget);
+
+        string danglingJunctionDir = Path.Combine(companiesDir, ValidCompanyId);
+        CreateWindowsDirectoryJunction(danglingJunctionDir, ephemeralTarget);
+
+        // Delete the target so the NTFS junction becomes genuinely dangling.
+        Directory.Delete(ephemeralTarget, recursive: true);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(scope.Root);
+            SqliteConnectionFactory factory = new(options);
+            string companyDbPath = Path.Combine(danglingJunctionDir, "company.db");
+
+            UnsafeWorkspacePathException dirEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.GetCompanyDirectoryPath(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", dirEx.FailureCode);
+
+            UnsafeWorkspacePathException dbEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.GetCompanyDatabasePath(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", dbEx.FailureCode);
+
+            UnsafeWorkspacePathException canonicalEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.ValidateCanonicalDatabasePath(companyDbPath));
+            Assert.Equal("PATH_REPARSE_POINT", canonicalEx.FailureCode);
+
+            UnsafeWorkspacePathException ensureEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.EnsureDirectoryWithinWorkspace(danglingJunctionDir));
+            Assert.Equal("PATH_REPARSE_POINT", ensureEx.FailureCode);
+
+            UnsafeWorkspacePathException existsEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => factory.CompanyDatabaseExists(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", existsEx.FailureCode);
+
+            UnsafeWorkspacePathException openEx = await Assert.ThrowsAsync<UnsafeWorkspacePathException>(
+                () => factory.OpenCompanyConnectionAsync(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", openEx.FailureCode);
+        }
+        finally
+        {
+            DeleteDirectoryJunctionIfExists(danglingJunctionDir);
+        }
+    }
+
+    [SymlinkRequiredFact]
+    public async Task WorkspacePathGuard_RejectsDanglingDirectorySymbolicLinkInAncestor()
+    {
+        using TempWorkspaceScope scope = new();
+        string companiesDir = Path.Combine(scope.Root, "Companies");
+        Directory.CreateDirectory(companiesDir);
+
+        string missingTargetDir = Path.Combine(scope.ExternalDirectory, "non-existent-symlink-dir-target");
+        string danglingDirSymlink = Path.Combine(companiesDir, ValidCompanyId);
+        Directory.CreateSymbolicLink(danglingDirSymlink, missingTargetDir);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(scope.Root);
+            SqliteConnectionFactory factory = new(options);
+            string companyDbPath = Path.Combine(danglingDirSymlink, "company.db");
+
+            UnsafeWorkspacePathException dirEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.GetCompanyDirectoryPath(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", dirEx.FailureCode);
+
+            UnsafeWorkspacePathException dbEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.GetCompanyDatabasePath(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", dbEx.FailureCode);
+
+            UnsafeWorkspacePathException canonicalEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.ValidateCanonicalDatabasePath(companyDbPath));
+            Assert.Equal("PATH_REPARSE_POINT", canonicalEx.FailureCode);
+
+            UnsafeWorkspacePathException ensureEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.EnsureDirectoryWithinWorkspace(danglingDirSymlink));
+            Assert.Equal("PATH_REPARSE_POINT", ensureEx.FailureCode);
+
+            UnsafeWorkspacePathException existsEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => factory.CompanyDatabaseExists(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", existsEx.FailureCode);
+
+            UnsafeWorkspacePathException openEx = await Assert.ThrowsAsync<UnsafeWorkspacePathException>(
+                () => factory.OpenCompanyConnectionAsync(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", openEx.FailureCode);
+        }
+        finally
+        {
+            DeleteDirectoryJunctionIfExists(danglingDirSymlink);
+        }
+    }
+
+    [SymlinkRequiredFact]
+    public async Task WorkspacePathGuard_RejectsDanglingFileSymbolicLinkAtDatabasePath()
+    {
+        using TempWorkspaceScope scope = new();
+        string companyDir = Path.Combine(scope.Root, "Companies", ValidCompanyId);
+        Directory.CreateDirectory(companyDir);
+
+        string missingTargetFile = Path.Combine(scope.ExternalDirectory, "non-existent-target.db");
+        string danglingFileSymlink = Path.Combine(companyDir, "company.db");
+        File.CreateSymbolicLink(danglingFileSymlink, missingTargetFile);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(scope.Root);
+            SqliteConnectionFactory factory = new(options);
+
+            UnsafeWorkspacePathException dbEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.GetCompanyDatabasePath(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", dbEx.FailureCode);
+
+            UnsafeWorkspacePathException canonicalEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.ValidateCanonicalDatabasePath(danglingFileSymlink));
+            Assert.Equal("PATH_REPARSE_POINT", canonicalEx.FailureCode);
+
+            UnsafeWorkspacePathException safeExistsEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => options.PathGuard.SafeFileExists(danglingFileSymlink));
+            Assert.Equal("PATH_REPARSE_POINT", safeExistsEx.FailureCode);
+
+            UnsafeWorkspacePathException companyExistsEx = Assert.Throws<UnsafeWorkspacePathException>(
+                () => factory.CompanyDatabaseExists(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", companyExistsEx.FailureCode);
+
+            UnsafeWorkspacePathException rwOpenEx = await Assert.ThrowsAsync<UnsafeWorkspacePathException>(
+                () => factory.OpenCompanyConnectionAsync(ValidCompanyId));
+            Assert.Equal("PATH_REPARSE_POINT", rwOpenEx.FailureCode);
+
+            UnsafeWorkspacePathException roOpenEx = await Assert.ThrowsAsync<UnsafeWorkspacePathException>(
+                () => factory.OpenReadOnlyVerificationConnectionAsync(danglingFileSymlink));
+            Assert.Equal("PATH_REPARSE_POINT", roOpenEx.FailureCode);
+        }
+        finally
+        {
+            DeleteFileEntryIfExists(danglingFileSymlink);
+        }
+    }
+
+    [Fact]
+    public void WorkspacePathGuard_AcceptsNormalMissingDirectoryForFutureCreation()
+    {
+        using TempWorkspaceScope scope = new();
+        SqliteWorkspaceOptions options = new(scope.Root);
+        SqliteConnectionFactory factory = new(options);
+
+        string expectedCompanyDir = Path.Combine(scope.Root, "Companies", ValidCompanyId);
+        string expectedCompanyDb = Path.Combine(expectedCompanyDir, "company.db");
+
+        Assert.False(Directory.Exists(expectedCompanyDir));
+        Assert.Equal(expectedCompanyDir, options.PathGuard.GetCompanyDirectoryPath(ValidCompanyId));
+        Assert.Equal(expectedCompanyDb, options.PathGuard.GetCompanyDatabasePath(ValidCompanyId));
+        Assert.Equal(expectedCompanyDb, options.PathGuard.ValidateCanonicalDatabasePath(expectedCompanyDb));
+        Assert.False(options.PathGuard.SafeFileExists(expectedCompanyDb));
+        Assert.False(factory.CompanyDatabaseExists(ValidCompanyId));
+
+        string createdDir = options.PathGuard.EnsureDirectoryWithinWorkspace(expectedCompanyDir);
+        Assert.Equal(expectedCompanyDir, createdDir);
+        Assert.True(Directory.Exists(createdDir));
+    }
+
+    [Fact]
+    public async Task WorkspacePathGuard_AcceptsNormalExistingDirectoryAndFile()
+    {
+        using TempWorkspaceScope scope = new();
+        SqliteWorkspaceOptions options = new(scope.Root);
+        SqliteConnectionFactory factory = new(options);
+
+        await using (SqliteConnection rwConn = await factory.OpenCompanyConnectionAsync(ValidCompanyId))
+        {
+            await ExecuteNonQueryAsync(rwConn, "CREATE TABLE ok_probe (id INTEGER PRIMARY KEY);");
+        }
+
+        string companyDir = options.PathGuard.GetCompanyDirectoryPath(ValidCompanyId);
+        string companyDb = options.PathGuard.GetCompanyDatabasePath(ValidCompanyId);
+
+        Assert.True(Directory.Exists(companyDir));
+        Assert.Equal(companyDir, options.PathGuard.EnsureDirectoryWithinWorkspace(companyDir));
+        Assert.Equal(companyDb, options.PathGuard.ValidateCanonicalDatabasePath(companyDb));
+        Assert.True(options.PathGuard.SafeFileExists(companyDb));
+        Assert.True(factory.CompanyDatabaseExists(ValidCompanyId));
+
+        await using SqliteConnection roConn = await factory.OpenReadOnlyVerificationConnectionAsync(companyDb);
+        Assert.Equal("ok", await ExecuteScalarStringAsync(roConn, "PRAGMA integrity_check;"));
+    }
+
+    [Fact]
     public async Task SqliteConnectionFactory_SeparatesReadWriteAndReadOnlyPragmas_AndReadsUncheckpointedWal()
     {
         using TempWorkspaceScope scope = new();
@@ -498,9 +695,33 @@ public sealed class WorkspacePathGuardAndConnectionTests
 
     private static void DeleteDirectoryJunctionIfExists(string junctionPath)
     {
-        if (Directory.Exists(junctionPath))
+        try
         {
             Directory.Delete(junctionPath, recursive: false);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Already absent.
+        }
+        catch (FileNotFoundException)
+        {
+            // Already absent.
+        }
+    }
+
+    private static void DeleteFileEntryIfExists(string filePath)
+    {
+        try
+        {
+            File.Delete(filePath);
+        }
+        catch (FileNotFoundException)
+        {
+            // Already absent.
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Already absent.
         }
     }
 
@@ -530,6 +751,68 @@ public sealed class WorkspacePathGuardAndConnectionTests
             if (Directory.Exists(_container))
             {
                 Directory.Delete(_container, recursive: true);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Executes live symbolic-link tests when the current OS process can create symbolic links,
+/// and explicitly marks them as skipped (never silently passed) when Windows lacks
+/// <c>SeCreateSymbolicLinkPrivilege</c> / Developer Mode.
+/// </summary>
+public sealed class SymlinkRequiredFactAttribute : FactAttribute
+{
+    private static readonly Lazy<string?> SkipReasonCache = new(ProbeSymbolicLinkSupport);
+
+    public SymlinkRequiredFactAttribute()
+    {
+        string? skipReason = SkipReasonCache.Value;
+        if (skipReason is not null)
+        {
+            Skip = skipReason;
+        }
+    }
+
+    private static string? ProbeSymbolicLinkSupport()
+    {
+        string probeDir = Path.Combine(Path.GetTempPath(), $"ld_symlink_probe_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(probeDir);
+
+        string probeLink = Path.Combine(probeDir, "probe-link.txt");
+        string probeMissingTarget = Path.Combine(probeDir, "missing-target.txt");
+
+        try
+        {
+            File.CreateSymbolicLink(probeLink, probeMissingTarget);
+            return null;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            return $"Symbolic link creation is not permitted in this Windows environment " +
+                   $"(requires SeCreateSymbolicLinkPrivilege or Windows Developer Mode): {ex.Message}";
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(probeLink);
+            }
+            catch
+            {
+                // Best-effort cleanup of probe symlink.
+            }
+
+            try
+            {
+                if (Directory.Exists(probeDir))
+                {
+                    Directory.Delete(probeDir, recursive: true);
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of probe directory.
             }
         }
     }

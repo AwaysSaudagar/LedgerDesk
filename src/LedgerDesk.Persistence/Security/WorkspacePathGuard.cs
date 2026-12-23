@@ -230,18 +230,26 @@ public sealed partial class WorkspacePathGuard
 
     /// <summary>
     /// Validates containment, reparse points, and same-volume identity before checking whether
-    /// a canonical workspace file exists.
+    /// a canonical workspace file exists. Rejects live and dangling reparse points without
+    /// following link targets.
     /// </summary>
     public bool SafeFileExists(string canonicalWorkspaceFilePath)
     {
         string validated = ValidateWorkspaceFilePath(canonicalWorkspaceFilePath);
-        if (!File.Exists(validated))
+        if (!TryProbeEntryAttributes(validated, out FileAttributes attributes))
         {
             return false;
         }
 
-        EnsureNotReparsePointIfExists(validated);
-        return true;
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new UnsafeWorkspacePathException(
+                "PATH_REPARSE_POINT",
+                $"Reparse point (NTFS junction, symlink, or volume mount point) detected at '{validated}'.",
+                validated);
+        }
+
+        return (attributes & FileAttributes.Directory) == 0;
     }
 
     /// <summary>
@@ -253,9 +261,23 @@ public sealed partial class WorkspacePathGuard
     {
         string validated = ValidateWorkspaceDirectoryPath(directoryPath);
 
-        if (!Directory.Exists(validated))
+        if (!TryProbeEntryAttributes(validated, out FileAttributes existingAttributes))
         {
             Directory.CreateDirectory(validated);
+        }
+        else if ((existingAttributes & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new UnsafeWorkspacePathException(
+                "PATH_REPARSE_POINT",
+                $"Reparse point (NTFS junction, symlink, or volume mount point) detected at '{validated}'.",
+                validated);
+        }
+        else if ((existingAttributes & FileAttributes.Directory) == 0)
+        {
+            throw new UnsafeWorkspacePathException(
+                "PATH_NOT_DIRECTORY",
+                $"Expected directory path '{validated}' already exists as a non-directory entry.",
+                validated);
         }
 
         // Re-validate the actual materialized directory handle immediately after creation.
@@ -527,28 +549,109 @@ public sealed partial class WorkspacePathGuard
         string[] segments = relative.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
 
         string current = root;
-        foreach (string segment in segments)
+        for (int i = 0; i < segments.Length; i++)
         {
-            current = Path.Combine(current, segment);
-            if (!Directory.Exists(current) && !File.Exists(current))
+            current = Path.Combine(current, segments[i]);
+
+            // Probe raw filesystem entry attributes without following symbolic links or reparse points.
+            // Unlike Directory.Exists/File.Exists, this detects dangling symbolic links and junctions
+            // and fails closed on unexpected OS probe errors.
+            if (!TryProbeEntryAttributes(current, out FileAttributes attributes))
             {
                 break;
             }
 
-            EnsureNotReparsePointIfExists(current);
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new UnsafeWorkspacePathException(
+                    "PATH_REPARSE_POINT",
+                    $"Reparse point (NTFS junction, symlink, or volume mount point) detected at '{current}'.",
+                    current);
+            }
+
+            if (i < segments.Length - 1 && (attributes & FileAttributes.Directory) == 0)
+            {
+                throw new UnsafeWorkspacePathException(
+                    "PATH_ANCESTOR_NOT_DIRECTORY",
+                    $"Path ancestor '{current}' exists as a non-directory entry and cannot contain child path '{canonicalPath}'.",
+                    current);
+            }
         }
     }
 
-    private static void EnsureNotReparsePointIfExists(string existingPath)
+    /// <summary>
+    /// Queries filesystem entry attributes for <paramref name="path"/> without following symbolic links
+    /// or reparse points. Returns <c>false</c> ONLY when the OS explicitly reports that the entry does
+    /// not exist (<c>ERROR_FILE_NOT_FOUND</c> or <c>ERROR_PATH_NOT_FOUND</c>). Any other OS error fails closed.
+    /// </summary>
+    private static bool TryProbeEntryAttributes(string path, out FileAttributes attributes)
     {
-        FileAttributes attributes = File.GetAttributes(existingPath);
-        if ((attributes & FileAttributes.ReparsePoint) != 0)
+        if (!OperatingSystem.IsWindows())
         {
-            throw new UnsafeWorkspacePathException(
-                "PATH_REPARSE_POINT",
-                $"Reparse point (NTFS junction, symlink, or volume mount point) detected at '{existingPath}'.",
-                existingPath);
+            try
+            {
+                attributes = File.GetAttributes(path);
+                return true;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                attributes = default;
+                return false;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                throw new UnsafeWorkspacePathException(
+                    "PATH_ATTRIBUTE_PROBE_FAILED",
+                    $"Failed to inspect filesystem attributes for '{path}'.",
+                    path,
+                    ex);
+            }
         }
+
+        uint rawAttributes = NativeMethods.GetFileAttributesW(path);
+        if (rawAttributes != NativeMethods.InvalidFileAttributes)
+        {
+            attributes = (FileAttributes)rawAttributes;
+            return true;
+        }
+
+        int win32Error = Marshal.GetLastWin32Error();
+        if (win32Error is NativeMethods.ErrorFileNotFound or NativeMethods.ErrorPathNotFound)
+        {
+            attributes = default;
+            return false;
+        }
+
+        // Secondary no-follow handle probe for locked entries (e.g. sharing violation) where
+        // CreateFileW with dwDesiredAccess=0 and FILE_FLAG_OPEN_REPARSE_POINT can still read metadata.
+        using SafeFileHandle handle = NativeMethods.CreateFileW(
+            path,
+            dwDesiredAccess: 0u,
+            dwShareMode: NativeMethods.FileShareRead | NativeMethods.FileShareWrite | NativeMethods.FileShareDelete,
+            lpSecurityAttributes: IntPtr.Zero,
+            dwCreationDisposition: NativeMethods.OpenExisting,
+            dwFlagsAndAttributes: NativeMethods.FileFlagBackupSemantics | NativeMethods.FileFlagOpenReparsePoint,
+            hTemplateFile: IntPtr.Zero);
+
+        if (!handle.IsInvalid
+            && NativeMethods.GetFileInformationByHandle(handle, out NativeMethods.ByHandleFileInformation info))
+        {
+            attributes = (FileAttributes)info.FileAttributes;
+            return true;
+        }
+
+        int handleError = Marshal.GetLastWin32Error();
+        if (handleError is NativeMethods.ErrorFileNotFound or NativeMethods.ErrorPathNotFound)
+        {
+            attributes = default;
+            return false;
+        }
+
+        throw new UnsafeWorkspacePathException(
+            "PATH_ATTRIBUTE_PROBE_FAILED",
+            $"Failed to inspect filesystem attributes for '{path}' without following links (Win32 error {win32Error}, handle error {handleError}).",
+            path,
+            new Win32Exception(win32Error));
     }
 
     private static WorkspaceVolumeIdentity ResolveVolumeIdentityFromDeepestExistingAncestor(string canonicalPath)
@@ -605,15 +708,24 @@ public sealed partial class WorkspacePathGuard
 
     private static string FindDeepestExistingDirectory(string canonicalPath)
     {
-        string? current = File.Exists(canonicalPath)
-            ? Path.GetDirectoryName(canonicalPath)
-            : canonicalPath;
+        string? current = canonicalPath;
 
         while (!string.IsNullOrEmpty(current))
         {
-            if (Directory.Exists(current))
+            if (TryProbeEntryAttributes(current, out FileAttributes attributes))
             {
-                return current;
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new UnsafeWorkspacePathException(
+                        "PATH_REPARSE_POINT",
+                        $"Reparse point (NTFS junction, symlink, or volume mount point) detected at '{current}'.",
+                        current);
+                }
+
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    return current;
+                }
             }
 
             string? parent = Path.GetDirectoryName(current);
@@ -688,6 +800,9 @@ public sealed partial class WorkspacePathGuard
         internal const uint FileFlagBackupSemantics = 0x02000000;
         internal const uint FileFlagOpenReparsePoint = 0x00200000;
         internal const uint FileAttributeReparsePoint = 0x00000400;
+        internal const uint InvalidFileAttributes = 0xFFFFFFFF;
+        internal const int ErrorFileNotFound = 2;
+        internal const int ErrorPathNotFound = 3;
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct FileTime
@@ -710,6 +825,9 @@ public sealed partial class WorkspacePathGuard
             public uint FileIndexHigh;
             public uint FileIndexLow;
         }
+
+        [DllImport("kernel32.dll", EntryPoint = "GetFileAttributesW", SetLastError = true, CharSet = CharSet.Unicode)]
+        internal static extern uint GetFileAttributesW(string lpFileName);
 
         [DllImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, CharSet = CharSet.Unicode)]
         internal static extern SafeFileHandle CreateFileW(
