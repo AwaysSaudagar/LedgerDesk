@@ -344,19 +344,27 @@ public sealed class WorkspaceMutexLock : IWorkspaceLock
         }
         finally
         {
-            ownershipState.MarkReleased();
-
             if (ownsMutex && mutex is not null)
             {
                 try
                 {
-                    // Guaranteed to execute on the exact OS thread that acquired the mutex.
+                    // Release OS mutex strictly on the acquiring owner thread.
                     mutex.ReleaseMutex();
-                }
-                finally
-                {
                     ownsMutex = false;
+
+                    // Clear atomic ownership state ONLY AFTER ReleaseMutex() succeeds.
+                    ownershipState.MarkReleased();
                 }
+                catch (Exception releaseEx)
+                {
+                    // Never falsely mark ownership Released if ReleaseMutex() fails.
+                    ownershipState.MarkReleaseFailed(releaseEx);
+                }
+            }
+            else
+            {
+                // OS mutex was never acquired (timeout, cancellation, or pre-acquisition failure).
+                ownershipState.MarkReleased();
             }
 
             mutex?.Dispose();
@@ -369,14 +377,24 @@ public sealed class WorkspaceMutexLock : IWorkspaceLock
         private const int NotHeld = 0;
         private const int Held = 1;
         private const int Released = 2;
+        private const int ReleaseFailed = 3;
 
         private int _state = NotHeld;
+        private Exception? _releaseFailure;
 
         public bool IsHeld => Volatile.Read(ref _state) == Held;
+
+        public Exception? ReleaseFailure => Volatile.Read(ref _releaseFailure);
 
         public void MarkHeld() => Interlocked.CompareExchange(ref _state, Held, NotHeld);
 
         public void MarkReleased() => Interlocked.Exchange(ref _state, Released);
+
+        public void MarkReleaseFailed(Exception failure)
+        {
+            Volatile.Write(ref _releaseFailure, failure);
+            Interlocked.Exchange(ref _state, ReleaseFailed);
+        }
     }
 
     private readonly record struct AcquireOutcome(
@@ -394,7 +412,7 @@ public sealed class WorkspaceMutexLock : IWorkspaceLock
         private readonly ManualResetEventSlim _releaseSignal;
         private readonly ManualResetEventSlim _threadExited;
         private readonly SemaphoreSlim _inProcessGate;
-        private int _disposed;
+        private int _disposeStarted;
         private int _abandonedRecoveryCompleted;
 
         internal WorkspaceMutexHandle(
@@ -425,7 +443,7 @@ public sealed class WorkspaceMutexLock : IWorkspaceLock
 
         public DateTimeOffset AcquiredAtUtc { get; }
 
-        public bool IsHeld => _ownershipState.IsHeld && Volatile.Read(ref _disposed) == 0;
+        public bool IsHeld => _ownershipState.IsHeld;
 
         public bool IsAbandonedRecoveryCompleted => Volatile.Read(ref _abandonedRecoveryCompleted) == 1;
 
@@ -433,7 +451,7 @@ public sealed class WorkspaceMutexLock : IWorkspaceLock
 
         internal void AcknowledgeAbandonedRecoveryInternal()
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0 || !_ownershipState.IsHeld, this);
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposeStarted) != 0 || !_ownershipState.IsHeld, this);
 
             if (!WasAbandoned)
             {
@@ -446,20 +464,30 @@ public sealed class WorkspaceMutexLock : IWorkspaceLock
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            if (Interlocked.Exchange(ref _disposeStarted, 1) != 0)
             {
                 return;
             }
 
             try
             {
-                _ownerLock.ClearActiveHandle(this);
-                _ownershipState.MarkReleased();
+                // Signal the dedicated owner thread and wait until ReleaseMutex() completes on that thread.
+                // Ownership state remains Held until the owner thread actually releases the OS mutex.
                 _releaseSignal.Set();
                 _threadExited.Wait();
+
+                _ownerLock.ClearActiveHandle(this);
+
+                if (_ownershipState.ReleaseFailure is Exception releaseFailure)
+                {
+                    throw new WorkspaceLockUnavailableException(
+                        $"Failed to release OS workspace mutex for '{WorkspaceRootDirectory}'.",
+                        releaseFailure);
+                }
             }
             finally
             {
+                _ownerLock.ClearActiveHandle(this);
                 _releaseSignal.Dispose();
                 _threadExited.Dispose();
                 _inProcessGate.Release();

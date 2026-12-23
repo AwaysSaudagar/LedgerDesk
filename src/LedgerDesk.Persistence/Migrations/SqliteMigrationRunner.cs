@@ -619,7 +619,11 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
 
             await VerifyPersistedMigrationRowAsync(rwConn, migration, cancellationToken).ConfigureAwait(false);
 
-            await ExecuteNonQueryAsync(rwConn, "COMMIT;", cancellationToken).ConfigureAwait(false);
+            // Honor caller cancellation strictly BEFORE commit; once COMMIT is initiated, let it
+            // complete atomically so pre-commit rollback vs. post-commit recovery are cleanly separated.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            await ExecuteNonQueryAsync(rwConn, "COMMIT;", CancellationToken.None).ConfigureAwait(false);
             transactionActive = false;
 
             return new AppliedSchemaMigration(
@@ -717,6 +721,8 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
         }
         catch (Exception verificationFailure)
         {
+            // Once COMMIT has succeeded, caller cancellation MUST NOT interrupt quarantine and
+            // verified snapshot restoration. Run recovery independently of caller cancellation.
             await RecoverFromPostCommitFailureAsync(
                     databaseKind,
                     databasePath,
@@ -724,8 +730,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                     previousVersion,
                     targetVersion,
                     snapshot,
-                    verificationFailure,
-                    cancellationToken)
+                    verificationFailure)
                 .ConfigureAwait(false);
         }
     }
@@ -737,9 +742,16 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
         int previousVersion,
         int targetVersion,
         VerifiedPreMigrationSnapshot? snapshot,
-        Exception verificationFailure,
-        CancellationToken cancellationToken)
+        Exception verificationFailure)
     {
+        // Independent non-cancelable recovery token: post-commit recovery must finish cleanly even
+        // when the caller canceled the original migration token during/before post-commit verification.
+        CancellationToken recoveryToken = CancellationToken.None;
+        bool wasCanceled = verificationFailure is OperationCanceledException;
+        string failureKind = wasCanceled
+            ? "Post-commit verification was canceled by the caller"
+            : "Post-commit verification failed";
+
         _connectionFactory.ClearPool(databasePath);
         SqliteConnection.ClearAllPools();
 
@@ -771,7 +783,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                 manualRecoveryRequired: true,
                 quarantineDirectory: Directory.Exists(quarantineDir) ? quarantineDir : null,
                 stagingDirectory: snapshot?.StagingDirectory,
-                message: $"Post-commit verification failed for {databaseKind} v{targetVersion}, and quarantining the suspect live bundle also failed. Manual recovery required.",
+                message: $"{failureKind} for {databaseKind} v{targetVersion}, and quarantining the suspect live bundle also failed. Manual recovery required.",
                 innerException: new AggregateException(verificationFailure, quarantineFailure));
         }
 
@@ -785,7 +797,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                 manualRecoveryRequired: false,
                 quarantineDirectory: quarantineDir,
                 stagingDirectory: null,
-                message: $"Post-commit verification failed for new {databaseKind} database v{targetVersion}. Suspect files were quarantined to '{quarantineDir}'.",
+                message: $"{failureKind} for new {databaseKind} database v{targetVersion}. Suspect files were quarantined to '{quarantineDir}'.",
                 innerException: verificationFailure);
         }
 
@@ -799,7 +811,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                 manualRecoveryRequired: true,
                 quarantineDirectory: quarantineDir,
                 stagingDirectory: null,
-                message: $"Post-commit verification failed for {databaseKind} v{targetVersion}, and no verified pre-migration snapshot was available. Manual recovery required.",
+                message: $"{failureKind} for {databaseKind} v{targetVersion}, and no verified pre-migration snapshot was available. Manual recovery required.",
                 innerException: verificationFailure);
         }
 
@@ -815,7 +827,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
 
             AssertNoSidecarsPresent(snapshot.SnapshotPath, "pre-migration snapshot (pre-restore)");
 
-            string currentSnapshotHash = await ComputeFileSha256Async(snapshot.SnapshotPath, cancellationToken)
+            string currentSnapshotHash = await ComputeFileSha256Async(snapshot.SnapshotPath, recoveryToken)
                 .ConfigureAwait(false);
 
             if (!string.Equals(currentSnapshotHash, snapshot.Sha256Checksum, StringComparison.Ordinal))
@@ -836,16 +848,16 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
 
             AssertNoSidecarsPresent(databasePath, "restored live database (pre-verification)");
 
-            string restoredHash = await ComputeFileSha256Async(databasePath, cancellationToken).ConfigureAwait(false);
+            string restoredHash = await ComputeFileSha256Async(databasePath, recoveryToken).ConfigureAwait(false);
             if (!string.Equals(restoredHash, snapshot.Sha256Checksum, StringComparison.Ordinal))
             {
                 throw new MigrationVerificationException(
                     $"Restored database SHA-256 mismatch: expected '{snapshot.Sha256Checksum}', actual '{restoredHash}'.");
             }
 
-            // Independent read-only verification on restored database (normal path; not sabotaged by PostCommitLiveVerification fault).
+            // Independent read-only verification on restored database using non-cancelable recoveryToken.
             await using (SqliteConnection roRestored = await _connectionFactory
-                .OpenReadOnlyVerificationConnectionAsync(databasePath, cancellationToken)
+                .OpenReadOnlyVerificationConnectionAsync(databasePath, recoveryToken)
                 .ConfigureAwait(false))
             {
                 _faultHook?.Invoke(
@@ -856,7 +868,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                 await VerifyIntegrityAndForeignKeysAsync(
                         roRestored,
                         $"restored database v{previousVersion}",
-                        cancellationToken)
+                        recoveryToken)
                     .ConfigureAwait(false);
             }
 
@@ -864,7 +876,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                     databaseKind,
                     databasePath,
                     manifest,
-                    cancellationToken)
+                    recoveryToken)
                 .ConfigureAwait(false);
 
             if (restoredStatus.CurrentVersion != previousVersion)
@@ -883,7 +895,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                 manualRecoveryRequired: false,
                 quarantineDirectory: quarantineDir,
                 stagingDirectory: null,
-                message: $"Post-commit verification failed for {databaseKind} v{targetVersion}. Suspect bundle quarantined to '{quarantineDir}' and verified v{previousVersion} snapshot restored.",
+                message: $"{failureKind} for {databaseKind} v{targetVersion}. Suspect bundle quarantined to '{quarantineDir}' and verified v{previousVersion} snapshot restored.",
                 innerException: verificationFailure);
         }
         catch (MigrationPostCommitVerificationException)
@@ -912,7 +924,7 @@ public sealed class SqliteMigrationRunner : ISchemaMigrationRunner
                 manualRecoveryRequired: true,
                 quarantineDirectory: quarantineDir,
                 stagingDirectory: snapshot.StagingDirectory,
-                message: $"Post-commit verification failed for {databaseKind} v{targetVersion}, and restoring verified v{previousVersion} snapshot also failed. " +
+                message: $"{failureKind} for {databaseKind} v{targetVersion}, and restoring verified v{previousVersion} snapshot also failed. " +
                          $"Staging ('{snapshot.StagingDirectory}') and quarantine ('{quarantineDir}') artifacts have been preserved for manual recovery.",
                 innerException: new AggregateException(verificationFailure, recoveryFailure));
         }

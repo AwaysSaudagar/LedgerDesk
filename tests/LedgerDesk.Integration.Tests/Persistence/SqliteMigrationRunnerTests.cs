@@ -594,6 +594,168 @@ public sealed class SqliteMigrationRunnerTests
         Assert.True(File.Exists(Path.Combine(ex.StagingDirectory!, "pre-migrate-v1.db")));
     }
 
+    [Fact]
+    public async Task PostCommitCallerCancellation_CompletesIndependentRecovery_RestoresPriorVersion_AndReportsCancellation()
+    {
+        using MigrationTestHarness harness = new();
+        await harness.Runner.MigrateRegistryAsync();
+
+        // 1. Pre-commit cancellation rolls back cleanly without invoking post-commit quarantine/recovery.
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        using (CancellationTokenSource preCommitCts = new())
+        {
+            SqliteMigrationRunner preCommitRunner = harness.CreateRunner(
+                registryManifest: manifest,
+                faultHook: (stage, version, _) =>
+                {
+                    if (stage == MigrationVerificationStage.PreCommitVerification && version == 2)
+                    {
+                        preCommitCts.Cancel();
+                    }
+                });
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => preCommitRunner.MigrateRegistryAsync(preCommitCts.Token));
+        }
+
+        Assert.Equal(1, (await harness.Runner.InspectRegistrySchemaAsync()).CurrentVersion);
+        Assert.False(Directory.Exists(harness.Options.QuarantineDirectory));
+
+        // 2. Post-commit cancellation: COMMIT succeeds, then caller cancels during PostCommitLiveVerification.
+        //    Recovery MUST NOT be interrupted by the canceled caller token, MUST restore v1 independently,
+        //    verify integrity/FKs/history, and report the original cancellation as InnerException.
+        bool cancellationTriggeredAfterCommit = false;
+        bool restoredVerificationRanWhileCallerTokenCanceled = false;
+
+        using CancellationTokenSource postCommitCts = new();
+        SqliteMigrationRunner postCommitRunner = harness.CreateRunner(
+            registryManifest: manifest,
+            faultHook: (stage, version, _) =>
+            {
+                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 2)
+                {
+                    cancellationTriggeredAfterCommit = true;
+                    // Cancel caller token; the subsequent post-commit SQLite verification step observes
+                    // the canceled caller token and throws OperationCanceledException.
+                    postCommitCts.Cancel();
+                }
+
+                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 2)
+                {
+                    // Proves independent recovery ran to completion even though caller's token is canceled.
+                    restoredVerificationRanWhileCallerTokenCanceled = postCommitCts.IsCancellationRequested;
+                }
+            });
+
+        MigrationPostCommitVerificationException ex = await Assert.ThrowsAsync<MigrationPostCommitVerificationException>(
+            () => postCommitRunner.MigrateRegistryAsync(postCommitCts.Token));
+
+        Assert.True(cancellationTriggeredAfterCommit);
+        Assert.True(postCommitCts.IsCancellationRequested);
+        Assert.True(restoredVerificationRanWhileCallerTokenCanceled);
+
+        // Recovery completed cleanly and original cancellation is preserved in diagnostic context.
+        Assert.Equal(2, ex.FailedTargetVersion);
+        Assert.Equal(1, ex.ExpectedRestoredVersion);
+        Assert.True(ex.RecoverySucceeded);
+        Assert.False(ex.ManualRecoveryRequired);
+        Assert.IsAssignableFrom<OperationCanceledException>(ex.InnerException);
+        Assert.False(string.IsNullOrWhiteSpace(ex.QuarantineDirectory));
+        Assert.True(File.Exists(Path.Combine(ex.QuarantineDirectory!, "suspect.db")));
+
+        // Live database is available, clean, and verified at restored version 1 with zero v2 objects.
+        SchemaMigrationStatus restoredStatus = await harness.Runner.InspectRegistrySchemaAsync();
+        Assert.Equal(1, restoredStatus.CurrentVersion);
+        Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-wal"));
+        Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-shm"));
+
+        await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v2_notes';"));
+        Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
+        Assert.Equal(0L, await CountRowsAsync(ro, "PRAGMA foreign_key_check;"));
+    }
+
+    [Fact]
+    public async Task WorkspaceMutexLock_OwnershipStateLifecycle_ClearsOnlyAfterOsMutexRelease_AndAllowsReacquisition()
+    {
+        using MigrationTestHarness harness = new();
+
+        // 1. Acquire lock: IsHeld and OwnsActiveHandle must both be true, and raw OS mutex must be busy.
+        int acquireCallerThreadId = Environment.CurrentManagedThreadId;
+        IWorkspaceLockHandle handle1 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        Assert.True(handle1.IsHeld);
+        Assert.True(harness.WorkspaceLock.OwnsActiveHandle(handle1));
+        Assert.False(CanAcquireOsMutexImmediatelyFromSeparateThread(harness.WorkspaceLock.MutexName));
+
+        // 2. Dispose from a provably different OS thread: signals dedicated owner thread and waits for exit.
+        int disposeCallerThreadId = -1;
+        Exception? disposeError = null;
+        Thread disposeThread = new(() =>
+        {
+            disposeCallerThreadId = Environment.CurrentManagedThreadId;
+            try
+            {
+                handle1.Dispose();
+            }
+            catch (Exception ex)
+            {
+                disposeError = ex;
+            }
+        })
+        {
+            IsBackground = true
+        };
+
+        disposeThread.Start();
+        Assert.True(disposeThread.Join(TimeSpan.FromSeconds(5)));
+        Assert.Null(disposeError);
+        Assert.NotEqual(acquireCallerThreadId, disposeCallerThreadId);
+
+        // 3. Ownership state is cleared AFTER OS mutex release; raw OS mutex is immediately available.
+        Assert.False(handle1.IsHeld);
+        Assert.False(harness.WorkspaceLock.OwnsActiveHandle(handle1));
+        Assert.True(CanAcquireOsMutexImmediatelyFromSeparateThread(harness.WorkspaceLock.MutexName));
+
+        // 4. Idempotent disposal does not throw or corrupt fairness gate.
+        handle1.Dispose();
+        await handle1.DisposeAsync();
+        Assert.False(handle1.IsHeld);
+
+        // 5. Disposed handle is rejected by migration lock validation.
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => harness.Runner.MigrateRegistryAsync(handle1));
+
+        // 6. Mutex can be freshly re-acquired and used for migration cleanly.
+        await using IWorkspaceLockHandle handle2 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        Assert.True(handle2.IsHeld);
+        Assert.False(handle2.WasAbandoned);
+        Assert.True(harness.WorkspaceLock.OwnsActiveHandle(handle2));
+
+        SchemaMigrationResult result = await harness.Runner.MigrateRegistryAsync(handle2);
+        Assert.Equal(1, result.FinalVersion);
+    }
+
+    private static bool CanAcquireOsMutexImmediatelyFromSeparateThread(string mutexName)
+    {
+        bool acquired = false;
+        Thread probeThread = new(() =>
+        {
+            using Mutex probeMutex = new(initiallyOwned: false, name: mutexName);
+            if (probeMutex.WaitOne(0))
+            {
+                acquired = true;
+                probeMutex.ReleaseMutex();
+            }
+        })
+        {
+            IsBackground = true
+        };
+
+        probeThread.Start();
+        Assert.True(probeThread.Join(TimeSpan.FromSeconds(5)));
+        return acquired;
+    }
+
     private static IReadOnlyList<MigrationScriptDefinition> BuildTwoVersionRegistryManifest() =>
     [
         .. MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry),
