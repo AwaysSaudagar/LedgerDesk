@@ -1,14 +1,28 @@
+using System.Globalization;
 using LedgerDesk.Domain.Common;
 using LedgerDesk.Persistence.Configuration;
+using LedgerDesk.Persistence.Security;
 using Microsoft.Data.Sqlite;
 
 namespace LedgerDesk.Persistence.Connections;
 
 /// <summary>
-/// Opens file-backed SQLite connections enforcing LedgerDesk persistence invariants.
+/// Opens validated file-backed SQLite connections enforcing LedgerDesk workspace path security
+/// and separate read-write vs. read-only verification PRAGMA initialization invariants.
 /// </summary>
 public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
 {
+    private const string ReadWritePostWalPragmas =
+        "PRAGMA foreign_keys = ON; " +
+        "PRAGMA synchronous = FULL; " +
+        "PRAGMA temp_store = MEMORY;";
+
+    private const string ReadOnlyVerificationPragmas =
+        "PRAGMA foreign_keys = ON; " +
+        "PRAGMA busy_timeout = 5000; " +
+        "PRAGMA query_only = ON; " +
+        "PRAGMA temp_store = MEMORY;";
+
     private readonly SqliteWorkspaceOptions _options;
 
     public SqliteConnectionFactory(SqliteWorkspaceOptions options)
@@ -16,28 +30,64 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         _options = Guard.NotNull(options);
     }
 
+    public WorkspacePathGuard PathGuard => _options.PathGuard;
+
     public string RegistryDatabasePath => _options.RegistryDatabasePath;
 
     public string WorkspaceRootDirectory => _options.WorkspaceRootDirectory;
 
     public string LogDirectory => _options.LogDirectory;
 
-    public async Task<SqliteConnection> OpenConnectionAsync(
+    public bool RegistryDatabaseExists() =>
+        _options.PathGuard.SafeFileExists(_options.PathGuard.GetRegistryDatabasePath());
+
+    public bool CompanyDatabaseExists(string companyId) =>
+        _options.PathGuard.SafeFileExists(_options.PathGuard.GetCompanyDatabasePath(companyId));
+
+    public string GetCompanyDatabasePath(string companyId) =>
+        _options.PathGuard.GetCompanyDatabasePath(companyId);
+
+    public Task<SqliteConnection> OpenRegistryConnectionAsync(CancellationToken cancellationToken = default)
+    {
+        string registryPath = _options.PathGuard.GetRegistryDatabasePath();
+        return OpenReadWriteValidatedAsync(registryPath, cancellationToken);
+    }
+
+    public Task<SqliteConnection> OpenCompanyConnectionAsync(
+        string companyId,
+        CancellationToken cancellationToken = default)
+    {
+        string companyPath = _options.PathGuard.GetCompanyDatabasePath(companyId);
+        return OpenReadWriteValidatedAsync(companyPath, cancellationToken);
+    }
+
+    public Task<SqliteConnection> OpenConnectionAsync(
         string databasePath,
         CancellationToken cancellationToken = default)
     {
-        string normalizedPath = Path.GetFullPath(Guard.NotNullOrWhiteSpace(databasePath));
-        string? directory = Path.GetDirectoryName(normalizedPath);
-        if (!string.IsNullOrEmpty(directory))
+        string validatedPath = _options.PathGuard.ValidateCanonicalDatabasePath(databasePath);
+        return OpenReadWriteValidatedAsync(validatedPath, cancellationToken);
+    }
+
+    public async Task<SqliteConnection> OpenReadOnlyVerificationConnectionAsync(
+        string databasePath,
+        CancellationToken cancellationToken = default)
+    {
+        string validatedPath = _options.PathGuard.ValidateCanonicalDatabasePath(databasePath);
+        if (!_options.PathGuard.SafeFileExists(validatedPath))
         {
-            Directory.CreateDirectory(directory);
+            throw new FileNotFoundException(
+                $"Cannot open read-only verification connection because database file does not exist: '{validatedPath}'.",
+                validatedPath);
         }
 
+        // Non-pooled, strictly ReadOnly, NEVER immutable=1 (which would ignore uncheckpointed -wal frames),
+        // and NEVER executes PRAGMA journal_mode = WAL.
         SqliteConnectionStringBuilder builder = new()
         {
-            DataSource = normalizedPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Pooling = true,
+            DataSource = validatedPath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false,
             ForeignKeys = true
         };
 
@@ -47,11 +97,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
             await using SqliteCommand pragmaCommand = connection.CreateCommand();
-            pragmaCommand.CommandText =
-                "PRAGMA journal_mode = WAL; " +
-                "PRAGMA foreign_keys = ON; " +
-                "PRAGMA synchronous = FULL; " +
-                "PRAGMA busy_timeout = 5000;";
+            pragmaCommand.CommandText = ReadOnlyVerificationPragmas;
             await pragmaCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
             return connection;
@@ -62,5 +108,73 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
             throw;
         }
     }
-}
 
+    public void ClearPool(string databasePath)
+    {
+        string validatedPath = _options.PathGuard.ValidateCanonicalDatabasePath(databasePath);
+        SqliteConnectionStringBuilder builder = CreateReadWriteConnectionStringBuilder(validatedPath);
+        using SqliteConnection poolKeyConnection = new(builder.ToString());
+        SqliteConnection.ClearPool(poolKeyConnection);
+    }
+
+    private async Task<SqliteConnection> OpenReadWriteValidatedAsync(
+        string validatedPath,
+        CancellationToken cancellationToken)
+    {
+        string? directory = Path.GetDirectoryName(validatedPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            _options.PathGuard.EnsureDirectoryWithinWorkspace(directory);
+        }
+
+        SqliteConnectionStringBuilder builder = CreateReadWriteConnectionStringBuilder(validatedPath);
+
+        SqliteConnection connection = new(builder.ToString());
+        try
+        {
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+            await using (SqliteCommand timeoutCommand = connection.CreateCommand())
+            {
+                timeoutCommand.CommandText = "PRAGMA busy_timeout = 5000;";
+                await timeoutCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using (SqliteCommand walCommand = connection.CreateCommand())
+            {
+                walCommand.CommandText = "PRAGMA journal_mode = WAL;";
+                string? activeMode = Convert.ToString(
+                    await walCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false),
+                    CultureInfo.InvariantCulture);
+
+                if (!string.Equals(activeMode, "wal", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"SQLite failed to enable WAL journal mode for '{validatedPath}'. Active journal_mode: '{activeMode}'.");
+                }
+            }
+
+            await using (SqliteCommand pragmaCommand = connection.CreateCommand())
+            {
+                pragmaCommand.CommandText = ReadWritePostWalPragmas;
+                await pragmaCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static SqliteConnectionStringBuilder CreateReadWriteConnectionStringBuilder(string validatedPath) =>
+        new()
+        {
+            DataSource = validatedPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = true,
+            ForeignKeys = true
+        };
+}

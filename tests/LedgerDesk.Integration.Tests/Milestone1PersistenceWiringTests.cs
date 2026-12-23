@@ -1,3 +1,4 @@
+using System.Globalization;
 using LedgerDesk.Persistence.Configuration;
 using LedgerDesk.Persistence.Connections;
 using LedgerDesk.Persistence.Transactions;
@@ -18,33 +19,40 @@ public sealed class Milestone1PersistenceWiringTests
         {
             SqliteWorkspaceOptions options = new(tempRoot);
             SqliteConnectionFactory factory = new(options);
-            string probeDbPath = Path.Combine(tempRoot, "probe.db");
+            string canonicalDbPath = factory.RegistryDatabasePath;
 
-            await using (SqliteConnection conn = await factory.OpenConnectionAsync(probeDbPath))
+            await using (SqliteConnection conn = await factory.OpenConnectionAsync(canonicalDbPath))
             {
                 await using SqliteCommand walCmd = conn.CreateCommand();
                 walCmd.CommandText = "PRAGMA journal_mode;";
                 string? journalMode = Convert.ToString(
                     await walCmd.ExecuteScalarAsync(),
-                    System.Globalization.CultureInfo.InvariantCulture);
+                    CultureInfo.InvariantCulture);
                 Assert.Equal("wal", journalMode, StringComparer.OrdinalIgnoreCase);
 
                 await using SqliteCommand fkCmd = conn.CreateCommand();
                 fkCmd.CommandText = "PRAGMA foreign_keys;";
                 long fk = Convert.ToInt64(
                     await fkCmd.ExecuteScalarAsync(),
-                    System.Globalization.CultureInfo.InvariantCulture);
+                    CultureInfo.InvariantCulture);
                 Assert.Equal(1L, fk);
 
                 await using SqliteCommand syncCmd = conn.CreateCommand();
                 syncCmd.CommandText = "PRAGMA synchronous;";
                 long sync = Convert.ToInt64(
                     await syncCmd.ExecuteScalarAsync(),
-                    System.Globalization.CultureInfo.InvariantCulture);
+                    CultureInfo.InvariantCulture);
                 Assert.Equal(2L, sync);
+
+                await using SqliteCommand tempStoreCmd = conn.CreateCommand();
+                tempStoreCmd.CommandText = "PRAGMA temp_store;";
+                long tempStore = Convert.ToInt64(
+                    await tempStoreCmd.ExecuteScalarAsync(),
+                    CultureInfo.InvariantCulture);
+                Assert.Equal(2L, tempStore);
             }
 
-            await using (SqliteUnitOfWork uow = new(factory, probeDbPath))
+            await using (SqliteUnitOfWork uow = new(factory, canonicalDbPath))
             {
                 Assert.False(uow.HasActiveTransaction);
                 await uow.BeginImmediateAsync();
@@ -68,4 +76,3 @@ public sealed class Milestone1PersistenceWiringTests
         }
     }
 }
-

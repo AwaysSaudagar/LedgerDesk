@@ -8,7 +8,8 @@ namespace LedgerDesk.DataAccess.Repositories;
 
 /// <summary>
 /// Dapper-backed implementation of <see cref="ICompanyRegistryRepository"/>.
-/// Milestone 1 performs read-only probing without creating unrequested persistent business databases.
+/// All filesystem probes and database connections flow strictly through <see cref="ISqliteConnectionFactory"/>
+/// and <c>WorkspacePathGuard</c>.
 /// </summary>
 public sealed class CompanyRegistryRepository : ICompanyRegistryRepository
 {
@@ -26,19 +27,21 @@ public sealed class CompanyRegistryRepository : ICompanyRegistryRepository
     public Task<bool> IsRegistryInitializedAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        bool exists = File.Exists(_connectionFactory.RegistryDatabasePath);
+        bool exists = _connectionFactory.RegistryDatabaseExists();
         return Task.FromResult(exists);
     }
 
     public async Task<int> GetRegisteredCompanyCountAsync(CancellationToken cancellationToken = default)
     {
-        if (!File.Exists(_connectionFactory.RegistryDatabasePath))
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (!_connectionFactory.RegistryDatabaseExists())
         {
             return 0;
         }
 
         await using SqliteConnection connection = await _connectionFactory
-            .OpenConnectionAsync(_connectionFactory.RegistryDatabasePath, cancellationToken)
+            .OpenReadOnlyVerificationConnectionAsync(_connectionFactory.RegistryDatabasePath, cancellationToken)
             .ConfigureAwait(false);
 
         const string tableCheckSql =
@@ -58,4 +61,3 @@ public sealed class CompanyRegistryRepository : ICompanyRegistryRepository
             .ConfigureAwait(false);
     }
 }
-
