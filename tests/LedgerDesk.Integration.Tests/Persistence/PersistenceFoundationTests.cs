@@ -1,0 +1,1302 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+using LedgerDesk.Application.Abstractions;
+using LedgerDesk.Domain.Numeric;
+using LedgerDesk.Persistence.Concurrency;
+using LedgerDesk.Persistence.Configuration;
+using LedgerDesk.Persistence.Connections;
+using LedgerDesk.Persistence.Execution;
+using LedgerDesk.Persistence.Migrations;
+using LedgerDesk.Persistence.Security;
+using LedgerDesk.Persistence.Transactions;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace LedgerDesk.Integration.Tests.Persistence;
+
+public sealed partial class PersistenceFoundationTests
+{
+    private const string CompanyId = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+    private const string CompanyId2 = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed";
+    private const string OperationUuid1 = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d";
+
+    [Fact]
+    public async Task OpenExistingWriteConnections_ThrowDatabaseNotReadyWithoutCreatingFiles_AndEnforcePragmasWhenMigrated()
+    {
+        using PersistenceTestHarness harness = new();
+
+        DatabaseNotReadyException regMissing = await Assert.ThrowsAsync<DatabaseNotReadyException>(
+            () => harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync());
+        Assert.Equal(DatabaseKind.Registry, regMissing.DatabaseKind);
+        Assert.Equal(0, regMissing.CurrentSchemaVersion);
+        Assert.False(File.Exists(harness.ConnectionFactory.RegistryDatabasePath));
+
+        DatabaseNotReadyException cmpMissing = await Assert.ThrowsAsync<DatabaseNotReadyException>(
+            () => harness.ConnectionFactory.OpenExistingCompanyWriteConnectionAsync(CompanyId));
+        Assert.Equal(DatabaseKind.Company, cmpMissing.DatabaseKind);
+        Assert.Equal(0, cmpMissing.CurrentSchemaVersion);
+        Assert.False(File.Exists(harness.ConnectionFactory.GetCompanyDatabasePath(CompanyId)));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(harness.ConnectionFactory.GetCompanyDatabasePath(CompanyId))));
+
+        await harness.MigrationRunner.MigrateRegistryAsync();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        await using (SqliteConnection regConn = await harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync())
+        {
+            await AssertReadWritePragmasAsync(regConn);
+        }
+
+        await using (SqliteConnection cmpConn = await harness.ConnectionFactory.OpenExistingCompanyWriteConnectionAsync(CompanyId))
+        {
+            await AssertReadWritePragmasAsync(cmpConn);
+        }
+    }
+
+    [Fact]
+    public async Task ReadOnlyConnections_EnforceQueryOnly_RejectWrites_SeeUncheckpointedWal_AndNeverMutateDeleteMode()
+    {
+        using PersistenceTestHarness harness = new();
+
+        await Assert.ThrowsAsync<DatabaseNotReadyException>(
+            () => harness.ConnectionFactory.OpenRegistryReadOnlyConnectionAsync());
+        Assert.False(File.Exists(harness.ConnectionFactory.RegistryDatabasePath));
+
+        await Assert.ThrowsAsync<DatabaseNotReadyException>(
+            () => harness.ConnectionFactory.OpenCompanyReadOnlyConnectionAsync(CompanyId));
+        Assert.False(File.Exists(harness.ConnectionFactory.GetCompanyDatabasePath(CompanyId)));
+
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // Write a committed row in WAL mode without running wal_checkpoint, then verify read-only visibility.
+        await using (SqliteConnection rw = await harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync())
+        {
+            await ExecuteRawNonQueryAsync(rw, $"""
+                INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at)
+                VALUES ('{CompanyId}', 'WAL Visible Co', 'Companies/{CompanyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+                """);
+
+            await using SqliteConnection ro = await harness.ConnectionFactory.OpenRegistryReadOnlyConnectionAsync();
+            Assert.Equal(1L, await ExecuteRawScalarInt64Async(ro, "PRAGMA query_only;"));
+            Assert.Equal(1L, await ExecuteRawScalarInt64Async(ro, "PRAGMA foreign_keys;"));
+            Assert.Equal(5000L, await ExecuteRawScalarInt64Async(ro, "PRAGMA busy_timeout;"));
+            Assert.Equal(2L, await ExecuteRawScalarInt64Async(ro, "PRAGMA temp_store;"));
+
+            long visibleCount = await ExecuteRawScalarInt64Async(
+                ro,
+                $"SELECT COUNT(*) FROM companies WHERE company_id = '{CompanyId}';");
+            Assert.Equal(1L, visibleCount);
+
+            SqliteException writeEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteRawNonQueryAsync(ro, $"""
+                INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at)
+                VALUES ('{CompanyId2}', 'Should Fail', 'Companies/{CompanyId2}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+                """));
+            PersistenceException translated = SqliteExceptionTranslator.Translate(writeEx, DatabaseKind.Registry, "RoWriteProbe");
+            Assert.IsType<PersistenceReadOnlyException>(translated);
+        }
+
+        // Verify a DELETE-mode database stays DELETE when opened read-only (never executes PRAGMA journal_mode=WAL).
+        string companyPath = harness.ConnectionFactory.GetCompanyDatabasePath(CompanyId);
+        Directory.CreateDirectory(Path.GetDirectoryName(companyPath)!);
+        await using (SqliteConnection deleteInit = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = companyPath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString()))
+        {
+            await deleteInit.OpenAsync();
+            await ExecuteRawNonQueryAsync(deleteInit, "PRAGMA journal_mode = DELETE; CREATE TABLE probe (id INTEGER PRIMARY KEY);");
+        }
+
+        await using (SqliteConnection roDelete = await harness.ConnectionFactory.OpenCompanyReadOnlyConnectionAsync(CompanyId))
+        {
+            string? mode = await ExecuteRawScalarStringAsync(roDelete, "PRAGMA journal_mode;");
+            Assert.Equal("delete", mode, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(1L, await ExecuteRawScalarInt64Async(roDelete, "PRAGMA query_only;"));
+        }
+
+        Assert.False(File.Exists(companyPath + "-wal"));
+        Assert.False(File.Exists(companyPath + "-shm"));
+    }
+
+    [Fact]
+    public async Task UnitOfWork_BeginImmediate_UsesNativeSqliteTransaction_AndAcquiresReservedWriteLockBeforeDml()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        await using IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        Assert.Equal(DatabaseKind.Registry, uow.DatabaseKind);
+        Assert.Null(uow.CompanyId);
+        Assert.False(uow.HasActiveTransaction);
+        Assert.False(uow.IsCompleted);
+
+        ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(uow);
+        Assert.Throws<InvalidOperationException>(() => _ = ctx.Connection);
+
+        await uow.BeginImmediateAsync();
+        Assert.True(uow.HasActiveTransaction);
+        Assert.False(uow.IsCompleted);
+        Assert.NotNull(ctx.Transaction);
+        Assert.NotNull(ctx.Connection);
+
+        // Before executing ANY DML on uow, a second direct SQLite connection with a short busy_timeout
+        // must hit SQLITE_BUSY on BEGIN IMMEDIATE, proving a RESERVED write lock is already held.
+        await using (SqliteConnection contender = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = harness.ConnectionFactory.RegistryDatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString()))
+        {
+            await contender.OpenAsync();
+            await ExecuteRawNonQueryAsync(contender, "PRAGMA busy_timeout = 50;");
+
+            await using SqliteCommand contenderBegin = contender.CreateCommand();
+            contenderBegin.CommandText = "BEGIN IMMEDIATE;";
+            contenderBegin.CommandTimeout = 1;
+            SqliteException busyEx = await Assert.ThrowsAsync<SqliteException>(
+                () => contenderBegin.ExecuteNonQueryAsync());
+            Assert.Equal(5, busyEx.SqliteErrorCode);
+            Assert.IsType<PersistenceBusyException>(SqliteExceptionTranslator.Translate(busyEx, DatabaseKind.Registry, "ContenderBegin"));
+        }
+
+        await uow.CommitAsync();
+        Assert.False(uow.HasActiveTransaction);
+        Assert.True(uow.IsCompleted);
+        Assert.Null(ctx.Transaction);
+
+        // After commit, the second connection acquires BEGIN IMMEDIATE cleanly.
+        await using (SqliteConnection contenderAfter = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = harness.ConnectionFactory.RegistryDatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString()))
+        {
+            await contenderAfter.OpenAsync();
+            await ExecuteRawNonQueryAsync(contenderAfter, "PRAGMA busy_timeout = 50;");
+            await ExecuteRawNonQueryAsync(contenderAfter, "BEGIN IMMEDIATE;");
+            await ExecuteRawNonQueryAsync(contenderAfter, "ROLLBACK;");
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWork_CommitPersists_RollbackDiscards_DisposeAutoRollsBack_AndPreservesSequentialReuse()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // 1. Sequential Begin -> Commit -> Begin -> Rollback on same UoW (M1 compatibility).
+        IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(uow);
+
+        await uow.BeginImmediateAsync();
+        await harness.Executor.ExecuteNonQueryAsync(
+            ctx,
+            "InsertCommittedCompany",
+            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+            "VALUES ($id, $name, $path, $created, $updated);",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = CompanyId,
+                ["$name"] = "Committed Co",
+                ["$path"] = $"Companies/{CompanyId}/company.db",
+                ["$created"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero),
+                ["$updated"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero)
+            });
+        await uow.CommitAsync();
+        Assert.True(uow.IsCompleted);
+        Assert.False(uow.HasActiveTransaction);
+
+        await uow.BeginImmediateAsync();
+        Assert.False(uow.IsCompleted);
+        Assert.True(uow.HasActiveTransaction);
+        await harness.Executor.ExecuteNonQueryAsync(
+            ctx,
+            "InsertRolledBackCompany",
+            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+            "VALUES ($id, $name, $path, $created, $updated);",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = CompanyId2,
+                ["$name"] = "RolledBack Co",
+                ["$path"] = $"Companies/{CompanyId2}/company.db",
+                ["$created"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero),
+                ["$updated"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero)
+            });
+        await uow.RollbackAsync();
+        Assert.True(uow.IsCompleted);
+        Assert.False(uow.HasActiveTransaction);
+
+        await uow.DisposeAsync();
+        // Idempotent second disposal must not throw.
+        await uow.DisposeAsync();
+        Assert.True(uow.IsCompleted);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => uow.BeginImmediateAsync());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => uow.CommitAsync());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => uow.RollbackAsync());
+
+        // 2. Uncommitted active transaction auto-rolls back on DisposeAsync.
+        await using (IUnitOfWork autoRollbackUow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            ISqliteTransactionContext autoCtx = SqliteTransactionContextAccessor.GetRequiredContext(autoRollbackUow);
+            await autoRollbackUow.BeginImmediateAsync();
+            await harness.Executor.ExecuteNonQueryAsync(
+                autoCtx,
+                "InsertUncommittedCompany",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, $created, $updated);",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId2,
+                    ["$name"] = "AutoRollback Co",
+                    ["$path"] = $"Companies/{CompanyId2}/company.db",
+                    ["$created"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero),
+                    ["$updated"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero)
+                });
+        }
+
+        // Verify only CompanyId persisted.
+        await using SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync();
+        long total = await harness.Executor.ExecuteScalarAsync<long>(
+            ro,
+            "CountCompanies",
+            "SELECT COUNT(*) FROM companies;");
+        Assert.Equal(1L, total);
+    }
+
+    [Fact]
+    public async Task UnitOfWork_PreCommitCancellation_TransitionsToFaultedPendingRollback_AndRollsBackEvenWithCanceledToken()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        using CancellationTokenSource cts = new();
+        await cts.CancelAsync();
+
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(uow);
+            await uow.BeginImmediateAsync();
+
+            await harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "InsertBeforeCanceledCommit",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, $created, $updated);",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId,
+                    ["$name"] = "Canceled Commit Co",
+                    ["$path"] = $"Companies/{CompanyId}/company.db",
+                    ["$created"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero),
+                    ["$updated"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero)
+                });
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => uow.CommitAsync(cts.Token));
+
+            // Transaction remains open in FaultedPendingRollback.
+            Assert.True(uow.HasActiveTransaction);
+            Assert.False(uow.IsCompleted);
+
+            // Retrying Commit or BeginImmediate must fail closed.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => uow.CommitAsync(CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => uow.BeginImmediateAsync(CancellationToken.None));
+
+            // RollbackAsync MUST succeed even when passed the already-canceled token.
+            await uow.RollbackAsync(cts.Token);
+            Assert.False(uow.HasActiveTransaction);
+            Assert.True(uow.IsCompleted);
+        }
+
+        await using SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync();
+        long persisted = await harness.Executor.ExecuteScalarAsync<long>(ro, "CountAfterCanceledCommit", "SELECT COUNT(*) FROM companies;");
+        Assert.Equal(0L, persisted);
+    }
+
+    [Fact]
+    public async Task UnitOfWork_CommitSqliteFailure_MarksConnectionTainted_AndRejectsReuse()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        await using IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(uow);
+
+        await uow.BeginImmediateAsync();
+
+        // Defer FK evaluation strictly inside this transaction so INSERT succeeds and COMMIT itself fails with SQLITE_CONSTRAINT_FOREIGNKEY.
+        await ExecuteRawNonQueryAsync(ctx.Connection, "PRAGMA defer_foreign_keys = ON;", ctx.Transaction);
+        await harness.Executor.ExecuteNonQueryAsync(
+            ctx,
+            "InsertDeferredFkViolation",
+            "INSERT INTO workspace_operations_log " +
+            "(operation_uuid, company_id, target_company_id, operation_type, state, staging_rel_path, destination_archive_path, started_at, updated_at) " +
+            "VALUES ($op, $missingCompany, $missingCompany, 'Backup', 'Staged', $staging, 'C:\\backups\\test.abak', $ts, $ts);",
+            new Dictionary<string, object?>
+            {
+                ["$op"] = OperationUuid1,
+                ["$missingCompany"] = CompanyId,
+                ["$staging"] = $".staging/{OperationUuid1}",
+                ["$ts"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero)
+            });
+
+        PersistenceConstraintViolationException commitEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => uow.CommitAsync());
+        Assert.Equal(ConstraintViolationKind.ForeignKey, commitEx.ViolationKind);
+        Assert.True(uow.HasActiveTransaction);
+
+        // Clean up active failed transaction via RollbackAsync.
+        await uow.RollbackAsync();
+        Assert.False(uow.HasActiveTransaction);
+
+        // Because a SQLite commit failure tainted the unit of work, sequential reuse must fail closed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => uow.BeginImmediateAsync());
+    }
+
+    [Fact]
+    public async Task UnitOfWorkAndReadOnlySession_DisposeAsync_PropagateLockReleaseFailure_WithoutSwallowingOrDoubleRelease()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // Construct a WorkspaceMutexLock whose ReleaseMutex fails deterministically.
+        WorkspaceMutexLock failingLock = new(
+            harness.Options,
+            releaseMutexAction: static _ => throw new InvalidOperationException("Simulated OS ReleaseMutex failure."));
+        SqliteMigrationRunner runner = new(harness.Options, harness.ConnectionFactory, failingLock);
+        SqliteUnitOfWorkFactory failingFactory = new(
+            harness.Options,
+            harness.ConnectionFactory,
+            failingLock,
+            runner,
+            TimeSpan.FromMilliseconds(250));
+
+        // 1. Write UoW disposal propagates WorkspaceLockUnavailableException and second DisposeAsync is idempotent.
+        IUnitOfWork uow = await failingFactory.CreateRegistryUnitOfWorkAsync();
+        await uow.BeginImmediateAsync();
+        await uow.CommitAsync();
+
+        WorkspaceLockUnavailableException uowDisposeEx = await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => uow.DisposeAsync().AsTask());
+        Assert.IsType<InvalidOperationException>(uowDisposeEx.InnerException);
+
+        // Second DisposeAsync must be an idempotent no-op (zero double-release).
+        await uow.DisposeAsync();
+
+        // Recover abandoned OS mutex left by the terminated faulty owner thread using a healthy lock instance.
+        await using (IWorkspaceLockHandle recoveryHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(recoveryHandle.WasAbandoned);
+        }
+
+        // 2. Read-only session disposal also propagates WorkspaceLockUnavailableException cleanly and is idempotent.
+        SqliteLockedReadOnlySession roSession = await failingFactory.OpenRegistryReadOnlySessionAsync();
+        WorkspaceLockUnavailableException roDisposeEx = await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => roSession.DisposeAsync().AsTask());
+        Assert.IsType<InvalidOperationException>(roDisposeEx.InnerException);
+
+        await roSession.DisposeAsync();
+
+        // Cleanly recover abandoned OS mutex so harness disposal leaves no lingering kernel state.
+        await using (IWorkspaceLockHandle recoveryHandle2 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(recoveryHandle2.WasAbandoned);
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWorkFactory_CoordinatesWriteAndReadOnlySessionsWithWorkspaceLock_AndClosesConnectionBeforeLockRelease()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        // 1. Write UoW retains IWorkspaceLock across full lifetime (before Begin, after Commit, until DisposeAsync).
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.WorkspaceLock.AcquireAsync(TimeSpan.FromMilliseconds(100)));
+
+            await uow.BeginImmediateAsync();
+            await uow.CommitAsync();
+
+            // Still locked until DisposeAsync closes connection and releases lock.
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.WorkspaceLock.AcquireAsync(TimeSpan.FromMilliseconds(100)));
+        }
+
+        // Lock is now immediately available.
+        await using (IWorkspaceLockHandle probe = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(2)))
+        {
+            Assert.True(probe.IsHeld);
+        }
+
+        // 2. Read-only session retains IWorkspaceLock across full lifetime and closes its non-pooled SQLite file handle BEFORE releasing lock.
+        await using (SqliteLockedReadOnlySession roSession = await harness.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId))
+        {
+            Assert.Equal(DatabaseKind.Company, roSession.DatabaseKind);
+            Assert.Equal(CompanyId, roSession.CompanyId);
+
+            long version = await harness.Executor.ExecuteScalarAsync<long>(
+                roSession,
+                "ReadCompanySchemaVersion",
+                "SELECT MAX(version) FROM schema_migrations;");
+            Assert.Equal(1L, version);
+
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.WorkspaceLock.AcquireAsync(TimeSpan.FromMilliseconds(100)));
+        }
+
+        // Immediately after roSession.DisposeAsync(), acquire lock, clear prior migration RW pools, and verify
+        // zero open file handles block an exclusive file move/replace (simulating P9.4 restore).
+        await using (IWorkspaceLockHandle restoreLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(2)))
+        {
+            Assert.True(restoreLock.IsHeld);
+            string companyDbPath = harness.ConnectionFactory.GetCompanyDatabasePath(CompanyId);
+            harness.ConnectionFactory.ClearPool(companyDbPath);
+
+            await using FileStream exclusiveProbe = new(
+                companyDbPath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None);
+            Assert.True(exclusiveProbe.Length > 0);
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWorkFactory_HeldWorkspaceLockOverloads_ValidateOwnership_PreserveCallerLock_AndEnforceAbandonedRecoveryBoundary()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        // 1. Valid caller-held lock succeeds for UoW and ReadOnlySession and is NOT disposed by them.
+        await using (IWorkspaceLockHandle heldLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync(heldLock))
+            {
+                await uow.BeginImmediateAsync();
+                await uow.CommitAsync();
+            }
+
+            Assert.True(heldLock.IsHeld);
+            Assert.True(harness.WorkspaceLock.OwnsActiveHandle(heldLock));
+
+            await using (SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId, heldLock))
+            {
+                long count = await harness.Executor.ExecuteScalarAsync<long>(ro, "ProbeCompany", "SELECT COUNT(*) FROM schema_migrations;");
+                Assert.Equal(1L, count);
+            }
+
+            Assert.True(heldLock.IsHeld);
+            Assert.True(harness.WorkspaceLock.OwnsActiveHandle(heldLock));
+        }
+
+        // 2. Disposed lock handle is rejected.
+        IWorkspaceLockHandle disposedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        await disposedHandle.DisposeAsync();
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync(disposedHandle));
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync(disposedHandle));
+
+        // 3. Foreign workspace lock handle (different workspace root) is rejected.
+        using PersistenceTestHarness otherHarness = new();
+        await using (IWorkspaceLockHandle foreignHandle = await otherHarness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync(foreignHandle));
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId, foreignHandle));
+        }
+
+        // 4. Abandoned OS mutex boundary:
+        //    a) Standalone factory call rejects abandoned OS mutex without acknowledging recovery and releases the lock.
+        CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName);
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+
+        //    b) Standalone read-only session also rejects abandoned OS mutex without acknowledging recovery.
+        CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName);
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync());
+
+        //    c) Caller-held abandoned handle rejected BEFORE AcknowledgeAbandonedRecovery, accepted AFTER.
+        CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName);
+        await using (IWorkspaceLockHandle abandonedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(abandonedHandle.WasAbandoned);
+            Assert.False(abandonedHandle.IsAbandonedRecoveryCompleted);
+
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync(abandonedHandle));
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync(abandonedHandle));
+
+            // Simulate P9.4 crash-recovery completion acknowledging the abandoned lock.
+            harness.WorkspaceLock.AcknowledgeAbandonedRecovery(abandonedHandle);
+            Assert.True(abandonedHandle.IsAbandonedRecoveryCompleted);
+
+            await using (IUnitOfWork postRecoveryUow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync(abandonedHandle))
+            {
+                await postRecoveryUow.BeginImmediateAsync();
+                await postRecoveryUow.CommitAsync();
+            }
+
+            await using (SqliteLockedReadOnlySession postRecoveryRo = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync(abandonedHandle))
+            {
+                long v = await harness.Executor.ExecuteScalarAsync<long>(postRecoveryRo, "PostRecoveryProbe", "SELECT MAX(version) FROM schema_migrations;");
+                Assert.Equal(1L, v);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWorkFactory_EnforcesAllSevenSchemaReadinessCases_WithoutMutatingDatabasesOrLeakingLock()
+    {
+        // Case 1: Missing DB -> DatabaseNotReadyException, file not created, lock released.
+        using (PersistenceTestHarness h1 = new())
+        {
+            DatabaseNotReadyException ex1 = await Assert.ThrowsAsync<DatabaseNotReadyException>(
+                () => h1.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+            Assert.Equal(0, ex1.CurrentSchemaVersion);
+            Assert.Equal(1, ex1.ExpectedSchemaVersion);
+            Assert.False(File.Exists(h1.ConnectionFactory.RegistryDatabasePath));
+            await AssertLockImmediatelyAcquirableAsync(h1.WorkspaceLock);
+
+            await Assert.ThrowsAsync<DatabaseNotReadyException>(
+                () => h1.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId));
+            Assert.False(File.Exists(h1.ConnectionFactory.GetCompanyDatabasePath(CompanyId)));
+            await AssertLockImmediatelyAcquirableAsync(h1.WorkspaceLock);
+
+            // Invalid companyId fails closed with UnsafeWorkspacePathException.
+            await Assert.ThrowsAsync<UnsafeWorkspacePathException>(
+                () => h1.UnitOfWorkFactory.CreateCompanyUnitOfWorkAsync("../escape"));
+            await AssertLockImmediatelyAcquirableAsync(h1.WorkspaceLock);
+        }
+
+        // Case 2: Empty 0-object DB -> DatabaseNotReadyException, lock released.
+        using (PersistenceTestHarness h2 = new())
+        {
+            await CreateEmptyDatabaseFileAsync(h2.ConnectionFactory.RegistryDatabasePath);
+
+            DatabaseNotReadyException ex2 = await Assert.ThrowsAsync<DatabaseNotReadyException>(
+                () => h2.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+            Assert.Equal(0, ex2.CurrentSchemaVersion);
+            await AssertLockImmediatelyAcquirableAsync(h2.WorkspaceLock);
+        }
+
+        // Case 3: Unversioned DB containing application objects without schema_migrations -> MigrationHistoryInvalidException.
+        using (PersistenceTestHarness h3 = new())
+        {
+            await CreateRawDatabaseAsync(
+                h3.ConnectionFactory.RegistryDatabasePath,
+                "CREATE TABLE orphan_ledger (id INTEGER PRIMARY KEY);");
+
+            await Assert.ThrowsAsync<MigrationHistoryInvalidException>(
+                () => h3.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+            await AssertLockImmediatelyAcquirableAsync(h3.WorkspaceLock);
+        }
+
+        // Case 4: Pending migrations (v1 DB opened against a 2-version manifest) -> DatabaseNotReadyException, NO auto-migration.
+        using (PersistenceTestHarness h4 = new())
+        {
+            await h4.MigrationRunner.MigrateRegistryAsync();
+
+            IReadOnlyList<MigrationScriptDefinition> builtIn = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
+            List<MigrationScriptDefinition> twoVersionManifest =
+            [
+                builtIn[0],
+                new MigrationScriptDefinition(
+                    DatabaseKind.Registry,
+                    version: 2,
+                    name: "0002_PendingRegistryMarker",
+                    rawSql: "CREATE TABLE pending_v2_marker (id INTEGER PRIMARY KEY);")
+            ];
+
+            SqliteMigrationRunner v2Runner = new(
+                h4.Options,
+                h4.ConnectionFactory,
+                h4.WorkspaceLock,
+                registryManifest: twoVersionManifest,
+                companyManifest: null,
+                faultHook: null);
+            SqliteUnitOfWorkFactory v2Factory = new(h4.Options, h4.ConnectionFactory, h4.WorkspaceLock, v2Runner);
+
+            DatabaseNotReadyException ex4 = await Assert.ThrowsAsync<DatabaseNotReadyException>(
+                () => v2Factory.CreateRegistryUnitOfWorkAsync());
+            Assert.Equal(1, ex4.CurrentSchemaVersion);
+            Assert.Equal(2, ex4.ExpectedSchemaVersion);
+            await AssertLockImmediatelyAcquirableAsync(h4.WorkspaceLock);
+
+            // Prove no auto-migration occurred: DB is still strictly at version 1.
+            SchemaMigrationStatus status = await h4.MigrationRunner.InspectRegistrySchemaAsync();
+            Assert.Equal(1, status.CurrentVersion);
+        }
+
+        // Case 5: Tampered migration history checksum -> MigrationChecksumMismatchException.
+        using (PersistenceTestHarness h5 = new())
+        {
+            await h5.MigrationRunner.MigrateRegistryAsync();
+
+            // Drop immutability trigger on a test-only DB to tamper checksum row directly.
+            await using (SqliteConnection raw = new(new SqliteConnectionStringBuilder
+            {
+                DataSource = h5.ConnectionFactory.RegistryDatabasePath,
+                Mode = SqliteOpenMode.ReadWrite,
+                Pooling = false
+            }.ToString()))
+            {
+                await raw.OpenAsync();
+                await ExecuteRawNonQueryAsync(raw, "DROP TRIGGER trg_reg_schema_migrations_no_update;");
+                await ExecuteRawNonQueryAsync(
+                    raw,
+                    "UPDATE schema_migrations SET sha256_checksum = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE version = 1;");
+            }
+
+            await Assert.ThrowsAsync<MigrationChecksumMismatchException>(
+                () => h5.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+            await AssertLockImmediatelyAcquirableAsync(h5.WorkspaceLock);
+        }
+
+        // Case 6: Future schema version (v2 DB opened against 1-version manifest) -> IncompatibleSchemaVersionException.
+        using (PersistenceTestHarness h6 = new())
+        {
+            IReadOnlyList<MigrationScriptDefinition> builtIn = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
+            List<MigrationScriptDefinition> twoVersionManifest =
+            [
+                builtIn[0],
+                new MigrationScriptDefinition(
+                    DatabaseKind.Registry,
+                    version: 2,
+                    name: "0002_FutureRegistryMarker",
+                    rawSql: "CREATE TABLE future_v2_marker (id INTEGER PRIMARY KEY);")
+            ];
+
+            SqliteMigrationRunner v2Runner = new(
+                h6.Options,
+                h6.ConnectionFactory,
+                h6.WorkspaceLock,
+                registryManifest: twoVersionManifest,
+                companyManifest: null,
+                faultHook: null);
+            await v2Runner.MigrateRegistryAsync();
+
+            // Now inspect through the standard v1 factory -> IncompatibleSchemaVersionException.
+            IncompatibleSchemaVersionException ex6 = await Assert.ThrowsAsync<IncompatibleSchemaVersionException>(
+                () => h6.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+            Assert.Equal(2, ex6.DatabaseVersion);
+            Assert.Equal(1, ex6.MaxSupportedVersion);
+            await AssertLockImmediatelyAcquirableAsync(h6.WorkspaceLock);
+        }
+
+        // Case 7: Ready migrated DB -> succeeds for both UoW and ReadOnlySession.
+        using (PersistenceTestHarness h7 = new())
+        {
+            await h7.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+            await using (IUnitOfWork uow = await h7.UnitOfWorkFactory.CreateCompanyUnitOfWorkAsync(CompanyId))
+            {
+                Assert.Equal(DatabaseKind.Company, uow.DatabaseKind);
+                Assert.Equal(CompanyId, uow.CompanyId);
+                await uow.BeginImmediateAsync();
+                await uow.CommitAsync();
+            }
+
+            await using (SqliteLockedReadOnlySession ro = await h7.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId))
+            {
+                Assert.Equal(DatabaseKind.Company, ro.DatabaseKind);
+                Assert.Equal(CompanyId, ro.CompanyId);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task SqliteCommandExecutor_RoundTripsDomainNumericAndTemporalTypes_AndRejectsProhibitedTypes()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        Money expectedMoney = Money.FromDecimal(99_999_999_999.9875m);
+        Quantity expectedQty = Quantity.FromDecimal(12345.6789m);
+        PercentageRate expectedRate = PercentageRate.FromPercent(18.2500m);
+        DateOnly expectedDate = new(2026, 4, 15);
+        DateTimeOffset expectedTimestamp = new(2026, 4, 15, 10, 30, 45, TimeSpan.FromHours(5.5));
+
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateCompanyUnitOfWorkAsync(CompanyId))
+        {
+            ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(uow);
+
+            // ExecuteNonQueryAsync requires active BEGIN IMMEDIATE transaction.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "WriteWithoutTx",
+                "INSERT INTO financial_years (label, start_date, end_date, status, is_default, created_at, updated_at) " +
+                "VALUES ('FY', '2026-04-01', '2027-03-31', 'Open', 1, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');"));
+
+            await uow.BeginImmediateAsync();
+
+            // Round-trip all canonical parameter types via SQLite SELECT echo & live company table writes.
+            Money echoedMoney = await harness.Executor.ExecuteScalarAsync<Money>(
+                ctx,
+                "EchoMoney",
+                "SELECT $m;",
+                new Dictionary<string, object?> { ["$m"] = expectedMoney });
+            Assert.Equal(expectedMoney, echoedMoney);
+
+            Quantity echoedQty = await harness.Executor.ExecuteScalarAsync<Quantity>(
+                ctx,
+                "EchoQuantity",
+                "SELECT $q;",
+                new Dictionary<string, object?> { ["$q"] = expectedQty });
+            Assert.Equal(expectedQty, echoedQty);
+
+            PercentageRate echoedRate = await harness.Executor.ExecuteScalarAsync<PercentageRate>(
+                ctx,
+                "EchoRate",
+                "SELECT $r;",
+                new Dictionary<string, object?> { ["$r"] = expectedRate });
+            Assert.Equal(expectedRate, echoedRate);
+
+            DateOnly echoedDate = await harness.Executor.ExecuteScalarAsync<DateOnly>(
+                ctx,
+                "EchoDateOnly",
+                "SELECT $d;",
+                new Dictionary<string, object?> { ["$d"] = expectedDate });
+            Assert.Equal(expectedDate, echoedDate);
+
+            DateTimeOffset echoedTs = await harness.Executor.ExecuteScalarAsync<DateTimeOffset>(
+                ctx,
+                "EchoDateTimeOffset",
+                "SELECT $ts;",
+                new Dictionary<string, object?> { ["$ts"] = expectedTimestamp });
+            Assert.Equal(expectedTimestamp.ToUniversalTime(), echoedTs);
+            Assert.Equal(TimeSpan.Zero, echoedTs.Offset);
+
+            bool echoedTrue = await harness.Executor.ExecuteScalarAsync<bool>(
+                ctx,
+                "EchoBoolTrue",
+                "SELECT $b;",
+                new Dictionary<string, object?> { ["$b"] = true });
+            Assert.True(echoedTrue);
+
+            string? echoedNull = await harness.Executor.ExecuteScalarAsync<string>(
+                ctx,
+                "EchoNull",
+                "SELECT $n;",
+                new Dictionary<string, object?> { ["$n"] = null });
+            Assert.Null(echoedNull);
+
+            // Insert a real financial_year row using typed DateOnly, bool, DateTimeOffset parameters.
+            int affected = await harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "InsertFinancialYear",
+                "INSERT INTO financial_years (label, start_date, end_date, status, is_default, created_at, updated_at) " +
+                "VALUES ($label, $start, $end, 'Open', $isDefault, $created, $updated);",
+                new Dictionary<string, object?>
+                {
+                    ["$label"] = "FY 2026-27",
+                    ["$start"] = new DateOnly(2026, 4, 1),
+                    ["$end"] = new DateOnly(2027, 3, 31),
+                    ["$isDefault"] = true,
+                    ["$created"] = expectedTimestamp,
+                    ["$updated"] = expectedTimestamp
+                });
+            Assert.Equal(1, affected);
+
+            // Prohibited parameter types: float, double, raw decimal.
+            await Assert.ThrowsAsync<ArgumentException>(() => harness.Executor.ExecuteScalarAsync<long>(
+                ctx,
+                "RejectFloat",
+                "SELECT $v;",
+                new Dictionary<string, object?> { ["$v"] = 12.5f }));
+
+            await Assert.ThrowsAsync<ArgumentException>(() => harness.Executor.ExecuteScalarAsync<long>(
+                ctx,
+                "RejectDouble",
+                "SELECT $v;",
+                new Dictionary<string, object?> { ["$v"] = 12.5d }));
+
+            await Assert.ThrowsAsync<ArgumentException>(() => harness.Executor.ExecuteScalarAsync<long>(
+                ctx,
+                "RejectRawDecimal",
+                "SELECT $v;",
+                new Dictionary<string, object?> { ["$v"] = 12.5m }));
+
+            // Invalid parameter names rejected.
+            await Assert.ThrowsAsync<ArgumentException>(() => harness.Executor.ExecuteScalarAsync<long>(
+                ctx,
+                "RejectInvalidParamName",
+                "SELECT 1;",
+                new Dictionary<string, object?> { ["missing_prefix"] = 1L }));
+
+            await uow.CommitAsync();
+        }
+
+        // Verify ExecuteQueryAsync on SqliteLockedReadOnlySession.
+        await using SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId);
+        IReadOnlyList<(string Label, DateOnly Start, bool IsDefault)> years = await harness.Executor.ExecuteQueryAsync(
+            ro,
+            "SelectFinancialYears",
+            "SELECT label, start_date, is_default FROM financial_years ORDER BY financial_year_id;",
+            static reader => (
+                reader.GetString(0),
+                DateOnly.ParseExact(reader.GetString(1), "yyyy-MM-dd", CultureInfo.InvariantCulture),
+                reader.GetInt64(2) != 0L));
+
+        Assert.Single(years);
+        Assert.Equal(("FY 2026-27", new DateOnly(2026, 4, 1), true), years[0]);
+    }
+
+    [Fact]
+    public async Task SqliteExceptionTranslator_TranslatesLiveConstraintsAndCanonicalTriggers_AndSanitizesUnknownTriggersAndAbort()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        // 1. Live Registry constraints: CHECK, NOT NULL, UNIQUE, FOREIGN KEY, and canonical 1811 triggers.
+        await using (IUnitOfWork regUow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(regUow);
+            await regUow.BeginImmediateAsync();
+
+            // NOT NULL violation
+            PersistenceConstraintViolationException notNullEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerNotNull",
+                    "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                    "VALUES ($id, NULL, $path, $ts, $ts);",
+                    new Dictionary<string, object?>
+                    {
+                        ["$id"] = CompanyId,
+                        ["$path"] = $"Companies/{CompanyId}/company.db",
+                        ["$ts"] = "2026-04-01T00:00:00Z"
+                    }));
+            Assert.Equal(ConstraintViolationKind.NotNull, notNullEx.ViolationKind);
+            Assert.Null(notNullEx.TriggerCode);
+            Assert.Null(notNullEx.InnerException);
+
+            // CHECK violation (uppercase UUID violates DB-01 CHECK)
+            PersistenceConstraintViolationException checkEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerCheck",
+                    "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                    "VALUES ('3FA85F64-5717-4562-B3FC-2C963F66AFA6', 'Bad', 'Companies/3FA85F64-5717-4562-B3FC-2C963F66AFA6/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');"));
+            Assert.Equal(ConstraintViolationKind.Check, checkEx.ViolationKind);
+            Assert.Null(checkEx.TriggerCode);
+
+            // Insert valid company, then violate UNIQUE / PRIMARY KEY
+            await harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "InsertValidCompany",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, 'Valid Co', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId,
+                    ["$path"] = $"Companies/{CompanyId}/company.db"
+                });
+
+            PersistenceConstraintViolationException uniqueEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerUnique",
+                    "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                    "VALUES ($id, 'Dup Co', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                    new Dictionary<string, object?>
+                    {
+                        ["$id"] = CompanyId,
+                        ["$path"] = $"Companies/{CompanyId}/company.db"
+                    }));
+            Assert.Equal(ConstraintViolationKind.Unique, uniqueEx.ViolationKind);
+            Assert.Null(uniqueEx.TriggerCode);
+
+            // FOREIGN KEY violation
+            PersistenceConstraintViolationException fkEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerForeignKey",
+                    "INSERT INTO workspace_operations_log " +
+                    "(operation_uuid, company_id, target_company_id, operation_type, state, staging_rel_path, destination_archive_path, started_at, updated_at) " +
+                    "VALUES ($op, $missingCompany, $missingCompany, 'Backup', 'Staged', $staging, 'C:\\backups\\test.abak', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                    new Dictionary<string, object?>
+                    {
+                        ["$op"] = OperationUuid1,
+                        ["$missingCompany"] = CompanyId2,
+                        ["$staging"] = $".staging/{OperationUuid1}"
+                    }));
+            Assert.Equal(ConstraintViolationKind.ForeignKey, fkEx.ViolationKind);
+            Assert.Null(fkEx.TriggerCode);
+
+            // Canonical 1811 trigger: MIGRATION_IMMUTABLE
+            PersistenceConstraintViolationException migTrigEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerMigrationImmutable",
+                    "UPDATE schema_migrations SET name = 'tampered' WHERE version = 1;"));
+            Assert.Equal(ConstraintViolationKind.TriggerAbort, migTrigEx.ViolationKind);
+            Assert.Equal("MIGRATION_IMMUTABLE", migTrigEx.TriggerCode);
+            Assert.Equal(1811, migTrigEx.SqliteExtendedErrorCode);
+
+            // Canonical 1811 trigger: WOP_INSERT_STAGED_ONLY
+            PersistenceConstraintViolationException wopTrigEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerWopStagedOnly",
+                    "INSERT INTO workspace_operations_log " +
+                    "(operation_uuid, company_id, target_company_id, operation_type, state, staging_rel_path, destination_archive_path, started_at, updated_at) " +
+                    "VALUES ($op, $companyId, $companyId, 'Backup', 'Completed', $staging, 'C:\\backups\\test.abak', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                    new Dictionary<string, object?>
+                    {
+                        ["$op"] = OperationUuid1,
+                        ["$companyId"] = CompanyId,
+                        ["$staging"] = $".staging/{OperationUuid1}"
+                    }));
+            Assert.Equal(ConstraintViolationKind.TriggerAbort, wopTrigEx.ViolationKind);
+            Assert.Equal("WOP_INSERT_STAGED_ONLY", wopTrigEx.TriggerCode);
+
+            await regUow.CommitAsync();
+        }
+
+        // 2. Live Company canonical 1811 triggers: FY_LOCKED, AUDIT_IMMUTABLE, and unlisted trigger sanitization.
+        await using (IUnitOfWork cmpUow = await harness.UnitOfWorkFactory.CreateCompanyUnitOfWorkAsync(CompanyId))
+        {
+            ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(cmpUow);
+            await cmpUow.BeginImmediateAsync();
+
+            await harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "SeedLockedFy",
+                "INSERT INTO financial_years (financial_year_id, label, start_date, end_date, status, is_default, created_at, updated_at) " +
+                "VALUES (1, 'FY 2026-27', '2026-04-01', '2027-03-31', 'Locked', 1, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');");
+
+            PersistenceConstraintViolationException fyLockedEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerFyLocked",
+                    "INSERT INTO vouchers (financial_year_id, voucher_type, voucher_number, voucher_date, status, created_at, updated_at) " +
+                    "VALUES (1, 'Sale', 'INV-001', '2026-04-10', 'Draft', '2026-04-10T00:00:00Z', '2026-04-10T00:00:00Z');"));
+            Assert.Equal(ConstraintViolationKind.TriggerAbort, fyLockedEx.ViolationKind);
+            Assert.Equal("FY_LOCKED", fyLockedEx.TriggerCode);
+
+            // Unknown/unlisted 1811 trigger must return TriggerAbort with TriggerCode == null and zero raw text/PII leak.
+            await ExecuteRawNonQueryAsync(
+                ctx.Connection,
+                "CREATE TEMP TRIGGER trg_test_unlisted_secret BEFORE INSERT ON audit_logs BEGIN " +
+                "SELECT RAISE(ABORT, 'UNLISTED_SECRET: PAN=ABCDE1234F GSTIN=27ABCDE1234F1Z5'); END;",
+                ctx.Transaction);
+
+            PersistenceConstraintViolationException unknownTrigEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+                () => harness.Executor.ExecuteNonQueryAsync(
+                    ctx,
+                    "TriggerUnlistedSecret",
+                    "INSERT INTO audit_logs (entity_type, entity_id, operation, occurred_at) VALUES ('Test', '1', 'Create', '2026-04-01T00:00:00Z');"));
+            Assert.Equal(ConstraintViolationKind.TriggerAbort, unknownTrigEx.ViolationKind);
+            Assert.Null(unknownTrigEx.TriggerCode);
+            Assert.Null(unknownTrigEx.InnerException);
+            Assert.DoesNotContain("UNLISTED_SECRET", unknownTrigEx.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("ABCDE1234F", unknownTrigEx.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("ABCDE1234F", unknownTrigEx.ToString(), StringComparison.Ordinal);
+
+            await cmpUow.RollbackAsync();
+        }
+
+        // 3. Generic SQLITE_ABORT (error code 4) must NOT be classified as TriggerAbort.
+        SqliteException genericAbort = new("SQLite Error 4: 'FY_LOCKED: query aborted by user'.", errorCode: 4, extendedErrorCode: 4);
+        PersistenceException translatedAbort = SqliteExceptionTranslator.Translate(genericAbort, DatabaseKind.Company, "AbortProbe");
+        Assert.Equal(typeof(PersistenceException), translatedAbort.GetType());
+        Assert.IsNotType<PersistenceConstraintViolationException>(translatedAbort);
+        Assert.Equal(4, translatedAbort.SqliteErrorCode);
+        Assert.Null(translatedAbort.InnerException);
+        Assert.DoesNotContain("FY_LOCKED", translatedAbort.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SqliteExceptionTranslator_CanonicalTriggerCodes_MatchesAuthoritativeSchemaDocumentsExactly()
+    {
+        string repoRoot = LocateRepositoryRoot();
+        string registrySql = File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "registry-schema.sql"), Encoding.UTF8);
+        string companySql = File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "company-schema.sql"), Encoding.UTF8);
+
+        HashSet<string> extractedCodes = new(StringComparer.Ordinal);
+        foreach (Match match in RaiseAbortCodeRegex().Matches(registrySql))
+        {
+            extractedCodes.Add(match.Groups[1].Value);
+        }
+
+        foreach (Match match in RaiseAbortCodeRegex().Matches(companySql))
+        {
+            extractedCodes.Add(match.Groups[1].Value);
+        }
+
+        Assert.Equal(41, extractedCodes.Count);
+        Assert.Equal(41, SqliteExceptionTranslator.CanonicalTriggerCodes.Count);
+        Assert.True(
+            SqliteExceptionTranslator.CanonicalTriggerCodes.SetEquals(extractedCodes),
+            $"CanonicalTriggerCodes drifted from authoritative SQL schemas. " +
+            $"Missing: [{string.Join(", ", extractedCodes.Except(SqliteExceptionTranslator.CanonicalTriggerCodes))}]; " +
+            $"Extra: [{string.Join(", ", SqliteExceptionTranslator.CanonicalTriggerCodes.Except(extractedCodes))}].");
+    }
+
+    [Fact]
+    public async Task PersistenceTelemetry_LogsSanitizedMetadataOnly_AndNeverLeaksSensitivePayloadsOrRawSql()
+    {
+        const string sensitivePan = "SENSITIVE_PAN_ABCDE1234F";
+        const string sensitiveCustomer = "SENSITIVE_CUSTOMER_PAYLOAD_999";
+
+        using InMemoryLoggerFactory loggerFactory = new();
+        using PersistenceTestHarness harness = new(loggerFactory);
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(uow);
+            await uow.BeginImmediateAsync();
+
+            await harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "InsertSanitizedTelemetryCompany",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId,
+                    ["$name"] = sensitiveCustomer,
+                    ["$path"] = $"Companies/{CompanyId}/company.db"
+                });
+
+            // Trigger a UNIQUE constraint failure with another sensitive payload.
+            await Assert.ThrowsAsync<PersistenceConstraintViolationException>(() => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "DuplicateSanitizedTelemetryCompany",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId,
+                    ["$name"] = sensitivePan,
+                    ["$path"] = $"Companies/{CompanyId}/company.db"
+                }));
+
+            await uow.CommitAsync();
+        }
+
+        IReadOnlyList<string> logs = loggerFactory.Entries;
+        Assert.NotEmpty(logs);
+        Assert.Contains(logs, static entry => entry.Contains("InsertSanitizedTelemetryCompany", StringComparison.Ordinal));
+        Assert.Contains(logs, static entry => entry.Contains("DuplicateSanitizedTelemetryCompany", StringComparison.Ordinal));
+
+        foreach (string log in logs)
+        {
+            Assert.DoesNotContain(sensitivePan, log, StringComparison.Ordinal);
+            Assert.DoesNotContain(sensitiveCustomer, log, StringComparison.Ordinal);
+            Assert.DoesNotContain("INSERT INTO", log, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("VALUES (", log, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static async Task AssertReadWritePragmasAsync(SqliteConnection connection)
+    {
+        Assert.Equal("wal", await ExecuteRawScalarStringAsync(connection, "PRAGMA journal_mode;"), StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(1L, await ExecuteRawScalarInt64Async(connection, "PRAGMA foreign_keys;"));
+        Assert.Equal(2L, await ExecuteRawScalarInt64Async(connection, "PRAGMA synchronous;"));
+        Assert.Equal(5000L, await ExecuteRawScalarInt64Async(connection, "PRAGMA busy_timeout;"));
+        Assert.Equal(2L, await ExecuteRawScalarInt64Async(connection, "PRAGMA temp_store;"));
+    }
+
+    private static async Task AssertLockImmediatelyAcquirableAsync(WorkspaceMutexLock workspaceLock)
+    {
+        await using IWorkspaceLockHandle handle = await workspaceLock.AcquireAsync(TimeSpan.FromSeconds(2));
+        Assert.True(handle.IsHeld);
+    }
+
+    private static void CreateAbandonedWorkspaceMutex(string mutexName)
+    {
+        ManualResetEventSlim acquired = new(false);
+        Thread abandoner = new(() =>
+        {
+            Mutex mutex = new(initiallyOwned: false, name: mutexName);
+            try
+            {
+                bool got = mutex.WaitOne(TimeSpan.FromSeconds(5));
+                Assert.True(got);
+                acquired.Set();
+                // Intentionally exit thread WITHOUT calling ReleaseMutex() or Dispose() so Windows marks mutex abandoned.
+            }
+            catch (AbandonedMutexException)
+            {
+                acquired.Set();
+            }
+        })
+        {
+            IsBackground = true
+        };
+
+        abandoner.Start();
+        Assert.True(acquired.Wait(TimeSpan.FromSeconds(5)));
+        abandoner.Join();
+        acquired.Dispose();
+    }
+
+    private static async Task CreateEmptyDatabaseFileAsync(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await using SqliteConnection conn = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString());
+        await conn.OpenAsync();
+    }
+
+    private static async Task CreateRawDatabaseAsync(string path, string sql)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await using SqliteConnection conn = new(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Pooling = false
+        }.ToString());
+        await conn.OpenAsync();
+        await ExecuteRawNonQueryAsync(conn, sql);
+    }
+
+    private static async Task ExecuteRawNonQueryAsync(
+        SqliteConnection connection,
+        string sql,
+        SqliteTransaction? transaction = null)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        command.Transaction = transaction;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<long> ExecuteRawScalarInt64Async(SqliteConnection connection, string sql)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        object? result = await command.ExecuteScalarAsync();
+        return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<string?> ExecuteRawScalarStringAsync(SqliteConnection connection, string sql)
+    {
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        object? result = await command.ExecuteScalarAsync();
+        return Convert.ToString(result, CultureInfo.InvariantCulture);
+    }
+
+    private static string LocateRepositoryRoot()
+    {
+        DirectoryInfo? current = new(AppContext.BaseDirectory);
+        while (current is not null)
+        {
+            if (File.Exists(Path.Combine(current.FullName, "LedgerDesk.sln")))
+            {
+                return current.FullName;
+            }
+
+            current = current.Parent;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate LedgerDesk repository root containing LedgerDesk.sln.");
+    }
+
+    [GeneratedRegex(@"RAISE\s*\(\s*ABORT\s*,\s*'([A-Z0-9_]+):", RegexOptions.CultureInvariant)]
+    private static partial Regex RaiseAbortCodeRegex();
+
+    private sealed class PersistenceTestHarness : IDisposable
+    {
+        public PersistenceTestHarness(ILoggerFactory? loggerFactory = null)
+        {
+            WorkspaceRoot = Path.Combine(Path.GetTempPath(), $"ld_p93a_it_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(WorkspaceRoot);
+
+            Options = new SqliteWorkspaceOptions(WorkspaceRoot);
+            ConnectionFactory = new SqliteConnectionFactory(Options);
+            WorkspaceLock = new WorkspaceMutexLock(Options);
+            MigrationRunner = new SqliteMigrationRunner(Options, ConnectionFactory, WorkspaceLock);
+            UnitOfWorkFactory = new SqliteUnitOfWorkFactory(
+                Options,
+                ConnectionFactory,
+                WorkspaceLock,
+                MigrationRunner,
+                TimeSpan.FromSeconds(5),
+                loggerFactory);
+            Executor = new SqliteCommandExecutor(loggerFactory?.CreateLogger<SqliteCommandExecutor>());
+        }
+
+        public string WorkspaceRoot { get; }
+
+        public SqliteWorkspaceOptions Options { get; }
+
+        public SqliteConnectionFactory ConnectionFactory { get; }
+
+        public WorkspaceMutexLock WorkspaceLock { get; }
+
+        public SqliteMigrationRunner MigrationRunner { get; }
+
+        public SqliteUnitOfWorkFactory UnitOfWorkFactory { get; }
+
+        public SqliteCommandExecutor Executor { get; }
+
+        public void Dispose()
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(WorkspaceRoot))
+            {
+                Directory.Delete(WorkspaceRoot, recursive: true);
+            }
+        }
+    }
+
+    private sealed class InMemoryLoggerFactory : ILoggerFactory
+    {
+        private readonly ConcurrentQueue<string> _entries = new();
+
+        public IReadOnlyList<string> Entries => [.. _entries];
+
+        public void AddProvider(ILoggerProvider provider)
+        {
+        }
+
+        public ILogger CreateLogger(string categoryName) => new CapturingLogger(_entries, categoryName);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class CapturingLogger(ConcurrentQueue<string> entries, string categoryName) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                string formatted = formatter(state, exception);
+                entries.Enqueue($"[{logLevel}][{categoryName}][{eventId.Id}] {formatted}");
+            }
+        }
+    }
+}
+
