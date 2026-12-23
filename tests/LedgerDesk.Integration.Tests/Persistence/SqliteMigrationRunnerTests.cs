@@ -684,6 +684,7 @@ public sealed class SqliteMigrationRunnerTests
         int acquireCallerThreadId = Environment.CurrentManagedThreadId;
         IWorkspaceLockHandle handle1 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
         Assert.True(handle1.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Held, WorkspaceMutexLock.InspectOwnershipState(handle1));
         Assert.True(harness.WorkspaceLock.OwnsActiveHandle(handle1));
         Assert.False(CanAcquireOsMutexImmediatelyFromSeparateThread(harness.WorkspaceLock.MutexName));
 
@@ -711,8 +712,9 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Null(disposeError);
         Assert.NotEqual(acquireCallerThreadId, disposeCallerThreadId);
 
-        // 3. Ownership state is cleared AFTER OS mutex release; raw OS mutex is immediately available.
+        // 3. Ownership state is Released AFTER OS mutex release; raw OS mutex is immediately available.
         Assert.False(handle1.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Released, WorkspaceMutexLock.InspectOwnershipState(handle1));
         Assert.False(harness.WorkspaceLock.OwnsActiveHandle(handle1));
         Assert.True(CanAcquireOsMutexImmediatelyFromSeparateThread(harness.WorkspaceLock.MutexName));
 
@@ -720,6 +722,7 @@ public sealed class SqliteMigrationRunnerTests
         handle1.Dispose();
         await handle1.DisposeAsync();
         Assert.False(handle1.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Released, WorkspaceMutexLock.InspectOwnershipState(handle1));
 
         // 5. Disposed handle is rejected by migration lock validation.
         await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
@@ -728,11 +731,91 @@ public sealed class SqliteMigrationRunnerTests
         // 6. Mutex can be freshly re-acquired and used for migration cleanly.
         await using IWorkspaceLockHandle handle2 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
         Assert.True(handle2.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Held, WorkspaceMutexLock.InspectOwnershipState(handle2));
         Assert.False(handle2.WasAbandoned);
         Assert.True(harness.WorkspaceLock.OwnsActiveHandle(handle2));
 
         SchemaMigrationResult result = await harness.Runner.MigrateRegistryAsync(handle2);
         Assert.Equal(1, result.FinalVersion);
+    }
+
+    [Fact]
+    public async Task WorkspaceMutexLock_ReleaseFailure_KeepsIsHeldTrueUntilOwnerThreadExits_TransitionsToAbandoned_AndPreservesFairnessGate()
+    {
+        using MigrationTestHarness harness = new();
+        using ManualResetEventSlim releaseFailedOwnerStillAlive = new(initialState: false);
+        using ManualResetEventSlim allowOwnerThreadToExit = new(initialState: false);
+
+        InvalidOperationException simulatedReleaseFailure = new("Simulated OS ReleaseMutex failure.");
+
+        WorkspaceMutexLock failingReleaseLock = new(
+            harness.Options,
+            releaseMutexAction: _ => throw simulatedReleaseFailure,
+            onReleaseFailedBeforeOwnerExit: () =>
+            {
+                releaseFailedOwnerStillAlive.Set();
+                allowOwnerThreadToExit.Wait(TimeSpan.FromSeconds(5));
+            });
+
+        // 1. Acquire lock cleanly.
+        IWorkspaceLockHandle handle = await failingReleaseLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        Assert.True(handle.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Held, WorkspaceMutexLock.InspectOwnershipState(handle));
+        Assert.True(failingReleaseLock.OwnsActiveHandle(handle));
+
+        // 2. Start Dispose() on a background thread; owner thread will fail ReleaseMutex() and pause while still alive.
+        Task disposeTask = Task.Run(() => handle.Dispose());
+
+        Assert.True(
+            releaseFailedOwnerStillAlive.Wait(TimeSpan.FromSeconds(5)),
+            "Expected owner thread to reach ReleaseFailedOwnerAlive state.");
+
+        // 3. CRITICAL: While owner thread is STILL ALIVE after failed ReleaseMutex(),
+        //    IsHeld MUST remain true, state MUST be ReleaseFailedOwnerAlive, and the OS mutex MUST still be held!
+        Assert.True(handle.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.ReleaseFailedOwnerAlive, WorkspaceMutexLock.InspectOwnershipState(handle));
+        Assert.True(failingReleaseLock.OwnsActiveHandle(handle));
+        Assert.False(CanAcquireOsMutexImmediatelyFromSeparateThread(failingReleaseLock.MutexName));
+        Assert.False(disposeTask.IsCompleted);
+
+        // 4. Allow the owner thread to actually terminate; Dispose() joins it and MUST surface the release failure.
+        allowOwnerThreadToExit.Set();
+
+        WorkspaceLockUnavailableException disposeEx = await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => disposeTask);
+        Assert.Same(simulatedReleaseFailure, disposeEx.InnerException);
+
+        // 5. After owner-thread termination: terminal AbandonedAfterReleaseFailure state (distinct from Released!),
+        //    IsHeld is false, active handle is cleared, and double-dispose is idempotent (no double gate release).
+        Assert.False(handle.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.AbandonedAfterReleaseFailure, WorkspaceMutexLock.InspectOwnershipState(handle));
+        Assert.False(failingReleaseLock.OwnsActiveHandle(handle));
+
+        handle.Dispose();
+        await handle.DisposeAsync();
+        Assert.Equal(WorkspaceLockOwnershipState.AbandonedAfterReleaseFailure, WorkspaceMutexLock.InspectOwnershipState(handle));
+
+        // 6. Subsequent acquisition on a normal WorkspaceMutexLock MUST detect the abandoned OS mutex
+        //    (WasAbandoned == true) AND the in-process fairness gate must still enforce strict mutual exclusion
+        //    (proving the gate was released exactly once, neither leaked nor double-released!).
+        await using IWorkspaceLockHandle recoveredHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        Assert.True(recoveredHandle.WasAbandoned);
+        Assert.True(recoveredHandle.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Held, WorkspaceMutexLock.InspectOwnershipState(recoveredHandle));
+        Assert.True(harness.WorkspaceLock.OwnsActiveHandle(recoveredHandle));
+
+        // Proves fairness gate has count 0 (not double-released to 2!): second concurrent acquire must time out.
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+            () => harness.WorkspaceLock.AcquireAsync(TimeSpan.FromMilliseconds(100)));
+
+        // Normal disposal of recovered handle releases cleanly to Released state and allows clean re-acquisition.
+        await recoveredHandle.DisposeAsync();
+        Assert.False(recoveredHandle.IsHeld);
+        Assert.Equal(WorkspaceLockOwnershipState.Released, WorkspaceMutexLock.InspectOwnershipState(recoveredHandle));
+
+        await using IWorkspaceLockHandle cleanHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        Assert.False(cleanHandle.WasAbandoned);
+        Assert.True(cleanHandle.IsHeld);
     }
 
     private static bool CanAcquireOsMutexImmediatelyFromSeparateThread(string mutexName)
