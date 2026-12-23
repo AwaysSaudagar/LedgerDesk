@@ -15,5 +15,13 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="Migrations\Scripts\**\*.sql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LedgerDesk.Integration.Tests" />
+  </ItemGroup>
+
 </Project>
 

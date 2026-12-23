@@ -34,14 +34,17 @@ public enum PaymentType
 }
 
 /// <summary>
-/// Approved v1 payment modes (<c>ADR-001 PO-1</c>; Cheque mode is deferred to v2).
+/// Approved v1 payment modes (<c>ADR-001 PO-1</c>; Cheque mode is deferred to v2;
+/// <see cref="SettlementAdjustment"/> added per <c>DEC-P9-05</c> Option A for zero-cash
+/// voucher-linked discount and write-off settlements).
 /// </summary>
 public enum PaymentMode
 {
     Cash = 0,
     BankTransfer = 1,
     Upi = 2,
-    Card = 3
+    Card = 3,
+    SettlementAdjustment = 4
 }
 
 /// <summary>

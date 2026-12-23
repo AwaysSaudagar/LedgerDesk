@@ -9,9 +9,9 @@ public sealed class AccountingDomainEnumsTests
     [Fact]
     public void Po1_ChequeWorkflowDeferred_NoChequeModesActionsOrEnumMembersExistInDomain()
     {
-        // ADR-001 PO-1: PaymentMode has strictly 4 v1 modes (no Cheque)
+        // ADR-001 PO-1 + DEC-P9-05 Option A: PaymentMode has strictly 5 v1 modes (zero Cheque)
         Assert.Equal(
-            [PaymentMode.Cash, PaymentMode.BankTransfer, PaymentMode.Upi, PaymentMode.Card],
+            [PaymentMode.Cash, PaymentMode.BankTransfer, PaymentMode.Upi, PaymentMode.Card, PaymentMode.SettlementAdjustment],
             Enum.GetValues<PaymentMode>());
 
         // ADR-001 PO-1: JournalPostingAction has strictly Post and Reverse (no ChequeClear/ChequeBounce)

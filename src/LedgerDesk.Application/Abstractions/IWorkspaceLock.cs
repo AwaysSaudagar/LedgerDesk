@@ -17,6 +17,12 @@ public interface IWorkspaceLock
     /// Thrown when <paramref name="cancellationToken"/> is canceled before acquisition completes.
     /// </exception>
     Task<IWorkspaceLockHandle> AcquireAsync(TimeSpan timeout, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Verifies that <paramref name="handle"/> is the exact currently active, held lock handle
+    /// issued by this workspace lock instance for its canonical workspace root directory.
+    /// </summary>
+    bool OwnsActiveHandle(IWorkspaceLockHandle handle);
 }
 
 /// <summary>
@@ -32,7 +38,8 @@ public interface IWorkspaceLockHandle : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Indicates that the previous lock holder terminated abnormally without releasing the OS mutex.
-    /// Callers MUST run crash recovery before opening company databases when this flag is <c>true</c>.
+    /// Callers MUST run crash recovery before opening company databases or running migrations when
+    /// this flag is <c>true</c>.
     /// </summary>
     bool WasAbandoned { get; }
 
@@ -40,10 +47,24 @@ public interface IWorkspaceLockHandle : IAsyncDisposable, IDisposable
     /// UTC timestamp when exclusive ownership was acquired.
     /// </summary>
     DateTimeOffset AcquiredAtUtc { get; }
+
+    /// <summary>
+    /// Read-only atomic ownership indicator. <c>true</c> only after successful OS mutex acquisition
+    /// and before ownership release/disposal.
+    /// </summary>
+    bool IsHeld { get; }
+
+    /// <summary>
+    /// Read-only indicator showing whether Persistence crash recovery has successfully completed
+    /// and acknowledged recovery for an abandoned lock handle. Always <c>false</c> until the
+    /// Persistence recovery subsystem acknowledges successful completion.
+    /// </summary>
+    bool IsAbandonedRecoveryCompleted { get; }
 }
 
 /// <summary>
-/// Raised when exclusive workspace lock acquisition fails closed due to timeout or OS ACL/session denial.
+/// Raised when exclusive workspace lock acquisition fails closed due to timeout, OS ACL/session
+/// denial, or invalid/unowned/unrecovered lock handle state.
 /// </summary>
 public sealed class WorkspaceLockUnavailableException : InvalidOperationException
 {
@@ -57,4 +78,3 @@ public sealed class WorkspaceLockUnavailableException : InvalidOperationExceptio
     {
     }
 }
-

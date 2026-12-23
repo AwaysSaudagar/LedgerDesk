@@ -1,10 +1,25 @@
 -- ============================================================================
--- LedgerDesk — Phase 7.5.3 Company Database Schema (company.db)
--- Document ID : DB-CMP-7.5.3
+-- LedgerDesk — Phase 9 (P9.2) Company Database Schema (company.db)
+-- Document ID : DB-CMP-7.5.4
 -- Total Tables: 30 (27 core incl. structured withholding_tax_rules +
 --               withholding_events + 3 approved v1 extensions: bank_transfers,
 --               stock_adjustments, stock_adjustment_lines)
 -- PO-1 Clean  : ZERO payment_events, ZERO cheque_status, ZERO cheque modes/actions
+--
+-- Phase 9 (P9.2) Corrections Applied (DEC-P9-05 Option A):
+--   - payments: Made account_id nullable, added PaymentMode 'SettlementAdjustment',
+--     changed amount_money_scaled CHECK to >= 0, added mutually exclusive
+--     positive-cash vs. zero-cash SettlementAdjustment table-level constraints
+--     (requiring combined amount + discount + write_off > 0 and zero unallocated
+--     cash / withholding on zero-cash adjustments).
+--   - trg_payments_fy_and_immutability_update: Replaced OLD.account_id = NEW.account_id
+--     with null-safe OLD.account_id IS NEW.account_id so Posted SettlementAdjustment
+--     rows with NULL account_id can execute controlled Posted -> Reversed transitions.
+--   - payment_allocations: Changed allocated_money_scaled CHECK to >= 0 with
+--     CHECK (allocated_money_scaled + discount_money_scaled + write_off_money_scaled > 0).
+--   - trg_payment_allocations_insert_guard: Added explicit parent payment existence/status
+--     guard (Draft/Validated/Posted only) and zero-cash SettlementAdjustment guard
+--     (requiring allocated_money_scaled = 0 and discount + write_off > 0).
 --
 -- Phase 7.5.3 Corrections Applied:
 --   - TAX-03: Full 36-column immutability freeze on Posted withholding_events
@@ -707,11 +722,11 @@ CREATE TABLE payments (
     payment_number                  TEXT    NOT NULL,
     payment_date                    TEXT    NOT NULL CHECK (payment_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(payment_date) IS payment_date),
     party_id                        INTEGER NOT NULL REFERENCES parties(party_id),
-    account_id                      INTEGER NOT NULL REFERENCES accounts(account_id),
-    -- Cheque mode & lifecycle excluded from v1 per ADR-001 PO-1
-    payment_mode                    TEXT    NOT NULL CHECK (payment_mode IN ('Cash', 'BankTransfer', 'UPI', 'Card')),
+    account_id                      INTEGER NULL REFERENCES accounts(account_id),
+    -- Cheque mode & lifecycle excluded from v1 per ADR-001 PO-1; SettlementAdjustment added per DEC-P9-05 Option A
+    payment_mode                    TEXT    NOT NULL CHECK (payment_mode IN ('Cash', 'BankTransfer', 'UPI', 'Card', 'SettlementAdjustment')),
     reference_number                TEXT    NULL,
-    amount_money_scaled             INTEGER NOT NULL CHECK (amount_money_scaled > 0),
+    amount_money_scaled             INTEGER NOT NULL CHECK (amount_money_scaled >= 0),
     discount_money_scaled           INTEGER NOT NULL DEFAULT 0 CHECK (discount_money_scaled >= 0),
     write_off_money_scaled          INTEGER NOT NULL DEFAULT 0 CHECK (write_off_money_scaled >= 0),
     withholding_tax_money_scaled    INTEGER NOT NULL DEFAULT 0 CHECK (withholding_tax_money_scaled >= 0),
@@ -721,6 +736,12 @@ CREATE TABLE payments (
     notes                           TEXT    NOT NULL DEFAULT '',
     created_at                      TEXT    NOT NULL,
     updated_at                      TEXT    NOT NULL,
+    CHECK (amount_money_scaled + discount_money_scaled + write_off_money_scaled > 0),
+    CHECK (
+        (amount_money_scaled > 0 AND account_id IS NOT NULL AND payment_mode IN ('Cash', 'BankTransfer', 'UPI', 'Card'))
+        OR (amount_money_scaled = 0 AND account_id IS NULL AND payment_mode = 'SettlementAdjustment')
+    ),
+    CHECK (amount_money_scaled > 0 OR (cached_unallocated_money_scaled = 0 AND withholding_tax_money_scaled = 0)),
     UNIQUE (financial_year_id, payment_type, payment_number)
 );
 
@@ -762,7 +783,7 @@ BEGIN
         AND OLD.payment_number = NEW.payment_number
         AND OLD.payment_date = NEW.payment_date
         AND OLD.party_id = NEW.party_id
-        AND OLD.account_id = NEW.account_id
+        AND OLD.account_id IS NEW.account_id
         AND OLD.payment_mode = NEW.payment_mode
         AND OLD.reference_number IS NEW.reference_number
         AND OLD.amount_money_scaled = NEW.amount_money_scaled
@@ -786,19 +807,31 @@ CREATE TABLE payment_allocations (
     allocation_id               INTEGER PRIMARY KEY AUTOINCREMENT,
     payment_id                  INTEGER NOT NULL REFERENCES payments(payment_id),
     voucher_id                  INTEGER NOT NULL REFERENCES vouchers(voucher_id),
-    allocated_money_scaled      INTEGER NOT NULL CHECK (allocated_money_scaled > 0),
+    allocated_money_scaled      INTEGER NOT NULL CHECK (allocated_money_scaled >= 0),
     discount_money_scaled       INTEGER NOT NULL DEFAULT 0 CHECK (discount_money_scaled >= 0),
     write_off_money_scaled      INTEGER NOT NULL DEFAULT 0 CHECK (write_off_money_scaled >= 0),
     allocation_date             TEXT    NOT NULL CHECK (allocation_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date(allocation_date) IS allocation_date),
     is_reversed                 INTEGER NOT NULL DEFAULT 0 CHECK (is_reversed IN (0, 1)),
     reversed_at                 TEXT    NULL,
-    created_at                  TEXT    NOT NULL
+    created_at                  TEXT    NOT NULL,
+    CHECK (allocated_money_scaled + discount_money_scaled + write_off_money_scaled > 0)
 );
 
 CREATE TRIGGER trg_payment_allocations_insert_guard
 BEFORE INSERT ON payment_allocations
 FOR EACH ROW
 BEGIN
+    SELECT CASE WHEN NOT EXISTS (
+        SELECT 1 FROM payments
+        WHERE payment_id = NEW.payment_id AND status IN ('Draft', 'Validated', 'Posted')
+    ) THEN RAISE(ABORT, 'ALLOC_INVALID_PAYMENT: Allocations require an existing Draft, Validated, or Posted parent payment.') END;
+    SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM payments
+        WHERE payment_id = NEW.payment_id AND amount_money_scaled = 0
+    ) AND NOT (
+        NEW.allocated_money_scaled = 0
+        AND (NEW.discount_money_scaled + NEW.write_off_money_scaled) > 0
+    ) THEN RAISE(ABORT, 'ALLOC_ZERO_CASH_PAYMENT: Zero-cash SettlementAdjustment allocations must have allocated_money_scaled = 0 and positive discount or write-off.') END;
     SELECT CASE WHEN NOT EXISTS (
         SELECT 1 FROM vouchers
         WHERE voucher_id = NEW.voucher_id AND status = 'Posted' AND net_party_amount_money_scaled > 0
