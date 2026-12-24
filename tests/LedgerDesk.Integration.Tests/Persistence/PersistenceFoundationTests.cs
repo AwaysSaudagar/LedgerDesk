@@ -518,17 +518,21 @@ public sealed partial class PersistenceFoundationTests
 
         // 4. Abandoned OS mutex boundary:
         //    a) Standalone factory call rejects abandoned OS mutex without acknowledging recovery and releases the lock.
-        CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName);
-        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
-            () => harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+        using (CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName))
+        {
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
+        }
 
         //    b) Standalone read-only session also rejects abandoned OS mutex without acknowledging recovery.
-        CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName);
-        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
-            () => harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync());
+        using (CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName))
+        {
+            await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
+                () => harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync());
+        }
 
         //    c) Caller-held abandoned handle rejected BEFORE AcknowledgeAbandonedRecovery, accepted AFTER.
-        CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName);
+        using (CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName))
         await using (IWorkspaceLockHandle abandonedHandle = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
         {
             Assert.True(abandonedHandle.WasAbandoned);
@@ -1104,6 +1108,593 @@ public sealed partial class PersistenceFoundationTests
         }
     }
 
+    [Fact]
+    public async Task SqliteConnectionFactory_OpenAndPragmaFailures_SimultaneousConnectionDisposeFailure_PreservesPrimaryExceptionAndSanitizesSqliteCleanup()
+    {
+        const string sentinelPii = "SECRET_INIT_CLEANUP_PAN_ABCDE1234F";
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // 1. Single open/PRAGMA failure with healthy disposal rethrows exact original exception.
+        InvalidOperationException rwSinglePrimary = new("Simulated RW post-open PRAGMA failure.");
+        SqliteConnectionFactory rwSingleFactory = new(
+            harness.Options,
+            onAfterOpenAsync: (_, _) => Task.FromException(rwSinglePrimary),
+            disposeConnectionOnFailureAsync: null);
+        InvalidOperationException rwSingleThrown = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => rwSingleFactory.OpenExistingRegistryWriteConnectionAsync());
+        Assert.Same(rwSinglePrimary, rwSingleThrown);
+
+        // 2. RW open/PRAGMA failure + non-SQLite disposal failure -> AggregateException([primary, disposeFailure]).
+        InvalidOperationException rwDualPrimary = new("Simulated RW init primary failure.");
+        IOException rwDisposeFailure = new("Simulated RW connection disposal failure.");
+        int rwDisposeCalls = 0;
+        SqliteConnectionFactory rwDualFactory = new(
+            harness.Options,
+            onAfterOpenAsync: (_, _) => Task.FromException(rwDualPrimary),
+            disposeConnectionOnFailureAsync: async conn =>
+            {
+                rwDisposeCalls++;
+                await conn.DisposeAsync();
+                throw rwDisposeFailure;
+            });
+
+        AggregateException rwAgg = await Assert.ThrowsAsync<AggregateException>(
+            () => rwDualFactory.OpenExistingRegistryWriteConnectionAsync());
+        Assert.Equal(1, rwDisposeCalls);
+        Assert.Equal(2, rwAgg.InnerExceptions.Count);
+        Assert.Same(rwDualPrimary, rwAgg.InnerExceptions[0]);
+        Assert.Same(rwDisposeFailure, rwAgg.InnerExceptions[1]);
+
+        // 3. Read-only open/PRAGMA failure + SqliteException disposal failure -> sanitizes SQLite cleanup exception.
+        InvalidOperationException roPrimary = new("Simulated RO init primary failure.");
+        SqliteConnectionFactory roSqliteCleanupFactory = new(
+            harness.Options,
+            onAfterOpenAsync: (_, _) => Task.FromException(roPrimary),
+            disposeConnectionOnFailureAsync: async conn =>
+            {
+                await conn.DisposeAsync();
+                throw new SqliteException($"SQLite Error 10: '{sentinelPii}'.", errorCode: 10, extendedErrorCode: 10);
+            });
+
+        AggregateException roAgg = await Assert.ThrowsAsync<AggregateException>(
+            () => roSqliteCleanupFactory.OpenRegistryReadOnlyConnectionAsync());
+        Assert.Equal(2, roAgg.InnerExceptions.Count);
+        Assert.Same(roPrimary, roAgg.InnerExceptions[0]);
+        PersistenceCorruptionException sanitizedCleanup = Assert.IsType<PersistenceCorruptionException>(roAgg.InnerExceptions[1]);
+        Assert.Null(sanitizedCleanup.InnerException);
+        Assert.Equal(DatabaseKind.Registry, sanitizedCleanup.DatabaseKind);
+        Assert.DoesNotContain(sentinelPii, sanitizedCleanup.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(sentinelPii, roAgg.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UnitOfWork_DisposeAsync_UnexpectedRollbackAndTransactionDisposeFailures_StillCloseConnectionAndReleaseLockInOrder()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        List<string> steps = [];
+        IOException rollbackFailure = new("Simulated unexpected rollback failure during DisposeAsync.");
+        InvalidOperationException txDisposeFailure = new("Simulated unexpected transaction dispose failure during DisposeAsync.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        UnitOfWorkCleanupHooks hooks = new(
+            RollbackTransactionAsync: async (tx, ct) =>
+            {
+                steps.Add("Rollback");
+                await tx.RollbackAsync(ct);
+                throw rollbackFailure;
+            },
+            DisposeTransactionAsync: async tx =>
+            {
+                steps.Add("TransactionDispose");
+                await tx.DisposeAsync();
+                throw txDisposeFailure;
+            },
+            DisposeConnectionAsync: async conn =>
+            {
+                steps.Add("ConnectionDispose");
+                Assert.True(ownedLock.IsHeld);
+                await conn.DisposeAsync();
+            });
+
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: hooks);
+
+        await uow.BeginImmediateAsync();
+
+        AggregateException agg = await Assert.ThrowsAsync<AggregateException>(() => uow.DisposeAsync().AsTask());
+        Assert.Equal(["Rollback", "TransactionDispose", "ConnectionDispose"], steps);
+        Assert.False(ownedLock.IsHeld);
+        Assert.True(uow.IsCompleted);
+        Assert.False(uow.HasActiveTransaction);
+        Assert.Equal(2, agg.InnerExceptions.Count);
+        Assert.Same(rollbackFailure, agg.InnerExceptions[0]);
+        Assert.Same(txDisposeFailure, agg.InnerExceptions[1]);
+
+        // Owned lock was released cleanly and is immediately acquirable.
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+
+        // Second DisposeAsync is strictly idempotent (zero re-execution, zero double-release).
+        await uow.DisposeAsync();
+        Assert.Equal(3, steps.Count);
+    }
+
+    [Fact]
+    public async Task UnitOfWork_DisposeAsync_SimultaneousRollbackConnectionAndLockReleaseFailures_PreservesAllInOrderAndReleasesLockOnce()
+    {
+        const string sentinelPii = "SECRET_UOW_CONN_DISPOSE_PAN_999";
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        List<string> steps = [];
+        IOException rollbackFailure = new("Simulated rollback I/O failure.");
+        using Mutex mutexKeepAlive = new(initiallyOwned: false, name: harness.WorkspaceLock.MutexName);
+        WorkspaceMutexLock failingLock = new(
+            harness.Options,
+            releaseMutexAction: _ =>
+            {
+                steps.Add("LockRelease");
+                throw new InvalidOperationException("Simulated OS mutex release failure.");
+            });
+
+        IWorkspaceLockHandle ownedLock = await failingLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        UnitOfWorkCleanupHooks hooks = new(
+            RollbackTransactionAsync: async (tx, ct) =>
+            {
+                steps.Add("Rollback");
+                await tx.RollbackAsync(ct);
+                throw rollbackFailure;
+            },
+            DisposeTransactionAsync: async tx =>
+            {
+                steps.Add("TransactionDispose");
+                await tx.DisposeAsync();
+            },
+            DisposeConnectionAsync: async conn =>
+            {
+                steps.Add("ConnectionDispose");
+                Assert.True(ownedLock.IsHeld);
+                await conn.DisposeAsync();
+                throw new SqliteException($"SQLite Error 10: '{sentinelPii}'.", errorCode: 10, extendedErrorCode: 10);
+            });
+
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            failingLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: hooks);
+
+        await uow.BeginImmediateAsync();
+
+        AggregateException agg = await Assert.ThrowsAsync<AggregateException>(() => uow.DisposeAsync().AsTask());
+        Assert.Equal(["Rollback", "TransactionDispose", "ConnectionDispose", "LockRelease"], steps);
+        Assert.Equal(3, agg.InnerExceptions.Count);
+        Assert.Same(rollbackFailure, agg.InnerExceptions[0]);
+
+        PersistenceCorruptionException sanitizedConnEx = Assert.IsType<PersistenceCorruptionException>(agg.InnerExceptions[1]);
+        Assert.Null(sanitizedConnEx.InnerException);
+        Assert.DoesNotContain(sentinelPii, sanitizedConnEx.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(sentinelPii, agg.ToString(), StringComparison.Ordinal);
+
+        Assert.IsType<WorkspaceLockUnavailableException>(agg.InnerExceptions[2]);
+
+        // Second DisposeAsync must be an idempotent no-op (zero double-release).
+        await uow.DisposeAsync();
+        Assert.Equal(4, steps.Count);
+
+        // Cleanly recover abandoned OS mutex left by simulated release failure.
+        await using (IWorkspaceLockHandle recovery = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(recovery.WasAbandoned);
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWork_RollbackAsync_RollbackFailure_WithUnexpectedTransactionAndConnectionDisposeFailures_PreservesTranslatedRollbackException()
+    {
+        const string sentinelRollbackPii = "SECRET_ROLLBACK_PII_111";
+        const string sentinelConnPii = "SECRET_CONN_CORRUPT_PII_222";
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        InvalidOperationException txDisposeFailure = new("Simulated unexpected transaction dispose failure.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        UnitOfWorkCleanupHooks hooks = new(
+            RollbackTransactionAsync: async (tx, ct) =>
+            {
+                await tx.RollbackAsync(ct);
+                throw new SqliteException($"SQLite Error 10: '{sentinelRollbackPii}'.", errorCode: 10, extendedErrorCode: 10);
+            },
+            DisposeTransactionAsync: async tx =>
+            {
+                txDisposeCount++;
+                await tx.DisposeAsync();
+                throw txDisposeFailure;
+            },
+            DisposeConnectionAsync: async conn =>
+            {
+                connDisposeCount++;
+                await conn.DisposeAsync();
+                throw new SqliteException($"SQLite Error 11: '{sentinelConnPii}'.", errorCode: 11, extendedErrorCode: 11);
+            });
+
+        await using (SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: hooks))
+        {
+            await uow.BeginImmediateAsync();
+
+            AggregateException agg = await Assert.ThrowsAsync<AggregateException>(() => uow.RollbackAsync());
+            Assert.Equal(1, txDisposeCount);
+            Assert.Equal(1, connDisposeCount);
+            Assert.False(uow.HasActiveTransaction);
+            Assert.True(uow.IsCompleted);
+            Assert.Equal(3, agg.InnerExceptions.Count);
+
+            PersistenceCorruptionException primaryRollback = Assert.IsType<PersistenceCorruptionException>(agg.InnerExceptions[0]);
+            Assert.Equal("Rollback", primaryRollback.OperationName);
+            Assert.Null(primaryRollback.InnerException);
+            Assert.DoesNotContain(sentinelRollbackPii, primaryRollback.Message, StringComparison.Ordinal);
+
+            Assert.Same(txDisposeFailure, agg.InnerExceptions[1]);
+
+            PersistenceCorruptionException sanitizedConnCleanup = Assert.IsType<PersistenceCorruptionException>(agg.InnerExceptions[2]);
+            Assert.Null(sanitizedConnCleanup.InnerException);
+            Assert.DoesNotContain(sentinelConnPii, sanitizedConnCleanup.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(sentinelRollbackPii, agg.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain(sentinelConnPii, agg.ToString(), StringComparison.Ordinal);
+
+            // Tainted UoW rejects reuse.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => uow.BeginImmediateAsync());
+        }
+
+        // Owned lock was still released cleanly on DisposeAsync.
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task UnitOfWork_RollbackAsync_RollbackSucceeds_TransactionDisposeFails_DoesNotDoubleDisposeTransaction_StillClosesConnection()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // Subcase A: Rollback succeeds, transaction disposal fails, connection disposal succeeds.
+        int txDisposeCountA = 0;
+        int connDisposeCountA = 0;
+        InvalidOperationException txDisposeFailureA = new("Simulated post-rollback tx dispose failure A.");
+
+        IWorkspaceLockHandle lockA = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        await using (SqliteUnitOfWork uowA = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            lockA,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCountA++;
+                    await tx.DisposeAsync();
+                    throw txDisposeFailureA;
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCountA++;
+                    await conn.DisposeAsync();
+                })))
+        {
+            await uowA.BeginImmediateAsync();
+            InvalidOperationException thrownA = await Assert.ThrowsAsync<InvalidOperationException>(() => uowA.RollbackAsync());
+            Assert.Same(txDisposeFailureA, thrownA);
+            Assert.Equal(1, txDisposeCountA);
+            Assert.Equal(1, connDisposeCountA);
+            Assert.False(uowA.HasActiveTransaction);
+            Assert.True(uowA.IsCompleted);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => uowA.BeginImmediateAsync());
+        }
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+
+        // Subcase B: Rollback succeeds, transaction disposal fails, connection disposal ALSO fails -> NO double tx dispose!
+        int txDisposeCountB = 0;
+        int connDisposeCountB = 0;
+        InvalidOperationException txDisposeFailureB = new("Simulated post-rollback tx dispose failure B.");
+        IOException connDisposeFailureB = new("Simulated post-rollback connection dispose failure B.");
+
+        IWorkspaceLockHandle lockB = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        await using (SqliteUnitOfWork uowB = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            lockB,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCountB++;
+                    await tx.DisposeAsync();
+                    throw txDisposeFailureB;
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCountB++;
+                    await conn.DisposeAsync();
+                    throw connDisposeFailureB;
+                })))
+        {
+            await uowB.BeginImmediateAsync();
+            AggregateException aggB = await Assert.ThrowsAsync<AggregateException>(() => uowB.RollbackAsync());
+            Assert.Equal(1, txDisposeCountB);
+            Assert.Equal(1, connDisposeCountB);
+            Assert.Equal(2, aggB.InnerExceptions.Count);
+            Assert.Same(txDisposeFailureB, aggB.InnerExceptions[0]);
+            Assert.Same(connDisposeFailureB, aggB.InnerExceptions[1]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => uowB.BeginImmediateAsync());
+        }
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task UnitOfWorkFactory_WriteCreationFailure_SimultaneousLockReleaseFailure_PreservesPrimaryReadinessException()
+    {
+        using PersistenceTestHarness harness = new();
+
+        using Mutex mutexKeepAlive = new(initiallyOwned: false, name: harness.WorkspaceLock.MutexName);
+        int releaseAttempts = 0;
+        WorkspaceMutexLock failingLock = new(
+            harness.Options,
+            releaseMutexAction: _ =>
+            {
+                Interlocked.Increment(ref releaseAttempts);
+                throw new InvalidOperationException("Simulated OS lock release failure on write creation cleanup.");
+            });
+        SqliteMigrationRunner runner = new(harness.Options, harness.ConnectionFactory, failingLock);
+        SqliteUnitOfWorkFactory failingFactory = new(
+            harness.Options,
+            harness.ConnectionFactory,
+            failingLock,
+            runner,
+            TimeSpan.FromSeconds(2));
+
+        // 1. Registry write UoW creation fails (missing DB) + lock release fails.
+        AggregateException regAgg = await Assert.ThrowsAsync<AggregateException>(
+            () => failingFactory.CreateRegistryUnitOfWorkAsync());
+        Assert.Equal(1, Volatile.Read(ref releaseAttempts));
+        Assert.Equal(2, regAgg.InnerExceptions.Count);
+        DatabaseNotReadyException regPrimary = Assert.IsType<DatabaseNotReadyException>(regAgg.InnerExceptions[0]);
+        Assert.Equal(DatabaseKind.Registry, regPrimary.DatabaseKind);
+        Assert.IsType<WorkspaceLockUnavailableException>(regAgg.InnerExceptions[1]);
+
+        await using (IWorkspaceLockHandle recover1 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(recover1.WasAbandoned);
+        }
+
+        // 2. Company write UoW creation fails (missing DB) + lock release fails.
+        AggregateException cmpAgg = await Assert.ThrowsAsync<AggregateException>(
+            () => failingFactory.CreateCompanyUnitOfWorkAsync(CompanyId));
+        Assert.Equal(2, Volatile.Read(ref releaseAttempts));
+        Assert.Equal(2, cmpAgg.InnerExceptions.Count);
+        DatabaseNotReadyException cmpPrimary = Assert.IsType<DatabaseNotReadyException>(cmpAgg.InnerExceptions[0]);
+        Assert.Equal(DatabaseKind.Company, cmpPrimary.DatabaseKind);
+        Assert.IsType<WorkspaceLockUnavailableException>(cmpAgg.InnerExceptions[1]);
+
+        await using (IWorkspaceLockHandle recover2 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(recover2.WasAbandoned);
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWorkFactory_ReadOnlyCreationFailure_ConnectionDisposeFailure_StillReleasesOwnedLock_AndPreservesPrimaryException()
+    {
+        const string sentinelConnPii = "SECRET_FACTORY_RO_CLEANUP_PAN_777";
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        // Subcase A: Healthy lock, post-open primary failure + connection disposal throws -> owned lock STILL released!
+        InvalidOperationException primaryRegFailure = new("Simulated post-open Registry RO session failure.");
+        using ThrowingOnEventLoggerFactory throwingLoggerA = new(targetEventId: 2052, primaryRegFailure);
+        SqliteUnitOfWorkFactory roFactoryA = new(
+            harness.Options,
+            harness.ConnectionFactory,
+            harness.WorkspaceLock,
+            harness.MigrationRunner,
+            TimeSpan.FromSeconds(5),
+            throwingLoggerA,
+            disposeConnectionOnFailureAsync: async conn =>
+            {
+                await conn.DisposeAsync();
+                throw new SqliteException($"SQLite Error 10: '{sentinelConnPii}'.", errorCode: 10, extendedErrorCode: 10);
+            });
+
+        AggregateException aggA = await Assert.ThrowsAsync<AggregateException>(
+            () => roFactoryA.OpenRegistryReadOnlySessionAsync());
+        Assert.Equal(2, aggA.InnerExceptions.Count);
+        Assert.Same(primaryRegFailure, aggA.InnerExceptions[0]);
+        PersistenceCorruptionException sanitizedConnA = Assert.IsType<PersistenceCorruptionException>(aggA.InnerExceptions[1]);
+        Assert.Null(sanitizedConnA.InnerException);
+        Assert.DoesNotContain(sentinelConnPii, sanitizedConnA.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(sentinelConnPii, aggA.ToString(), StringComparison.Ordinal);
+
+        // Owned lock MUST have been released despite connection disposal failure.
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+
+        // Subcase B: Faulty lock release + connection disposal throws on Company RO session -> exact order & all 3 preserved!
+        List<string> steps = [];
+        InvalidOperationException primaryCmpFailure = new("Simulated post-open Company RO session failure.");
+        using ThrowingOnEventLoggerFactory throwingLoggerB = new(targetEventId: 2052, primaryCmpFailure);
+        using Mutex mutexKeepAlive = new(initiallyOwned: false, name: harness.WorkspaceLock.MutexName);
+        WorkspaceMutexLock failingLock = new(
+            harness.Options,
+            releaseMutexAction: _ =>
+            {
+                steps.Add("LockRelease");
+                throw new InvalidOperationException("Simulated OS lock release failure on RO creation cleanup.");
+            });
+        SqliteMigrationRunner runnerB = new(harness.Options, harness.ConnectionFactory, failingLock);
+        SqliteUnitOfWorkFactory roFactoryB = new(
+            harness.Options,
+            harness.ConnectionFactory,
+            failingLock,
+            runnerB,
+            TimeSpan.FromSeconds(5),
+            throwingLoggerB,
+            disposeConnectionOnFailureAsync: async conn =>
+            {
+                steps.Add("ConnectionDispose");
+                await conn.DisposeAsync();
+                throw new SqliteException($"SQLite Error 10: '{sentinelConnPii}'.", errorCode: 10, extendedErrorCode: 10);
+            });
+
+        AggregateException aggB = await Assert.ThrowsAsync<AggregateException>(
+            () => roFactoryB.OpenCompanyReadOnlySessionAsync(CompanyId));
+        Assert.Equal(["ConnectionDispose", "LockRelease"], steps);
+        Assert.Equal(3, aggB.InnerExceptions.Count);
+        Assert.Same(primaryCmpFailure, aggB.InnerExceptions[0]);
+        Assert.IsType<PersistenceCorruptionException>(aggB.InnerExceptions[1]);
+        Assert.IsType<WorkspaceLockUnavailableException>(aggB.InnerExceptions[2]);
+
+        await using (IWorkspaceLockHandle recover = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(recover.WasAbandoned);
+        }
+    }
+
+    [Fact]
+    public async Task UnitOfWorkFactory_HeldLockReadOnlyAndAbandonedLockCleanupFailures_PreservePrimaryAndEmitSanitizedTelemetryOnly()
+    {
+        const string sentinelRawExceptionSecret = "SENTINEL_RAW_MSG_SECRET_XYZ_98765";
+        const string sentinelSqlText = "SELECT secret_column FROM secret_table";
+
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // 1. Held-lock read-only overload: post-open failure disposes connection WITHOUT disposing caller's lock,
+        //    and preserves [primaryFailure, connDisposeFailure] while emitting sanitized telemetry only.
+        InvalidOperationException heldPrimary = new($"{sentinelRawExceptionSecret} | {sentinelSqlText} | {harness.WorkspaceRoot}");
+        IOException heldConnFailure = new($"ConnCleanup {sentinelRawExceptionSecret} | {harness.WorkspaceRoot}");
+        using ThrowingOnEventLoggerFactory telemetryLogger = new(targetEventId: 2052, heldPrimary);
+
+        int heldConnDisposeCount = 0;
+        SqliteUnitOfWorkFactory heldRoFactory = new(
+            harness.Options,
+            harness.ConnectionFactory,
+            harness.WorkspaceLock,
+            harness.MigrationRunner,
+            TimeSpan.FromSeconds(5),
+            telemetryLogger,
+            disposeConnectionOnFailureAsync: async conn =>
+            {
+                heldConnDisposeCount++;
+                await conn.DisposeAsync();
+                throw heldConnFailure;
+            });
+
+        await using (IWorkspaceLockHandle heldLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            AggregateException heldAgg = await Assert.ThrowsAsync<AggregateException>(
+                () => heldRoFactory.OpenRegistryReadOnlySessionAsync(heldLock));
+            Assert.Equal(1, heldConnDisposeCount);
+            Assert.Equal(2, heldAgg.InnerExceptions.Count);
+            Assert.Same(heldPrimary, heldAgg.InnerExceptions[0]);
+            Assert.Same(heldConnFailure, heldAgg.InnerExceptions[1]);
+
+            // Caller's held lock MUST remain untouched and actively owned.
+            Assert.True(heldLock.IsHeld);
+            Assert.True(harness.WorkspaceLock.OwnsActiveHandle(heldLock));
+        }
+
+        // 2. Abandoned OS mutex detected in AcquireNonAbandonedLockAsync + simultaneous lock-release failure.
+        using (CreateAbandonedWorkspaceMutex(harness.WorkspaceLock.MutexName))
+        {
+            WorkspaceMutexLock failingAbandonedLock = new(
+                harness.Options,
+                releaseMutexAction: _ => throw new InvalidOperationException($"LockReleaseFail {sentinelRawExceptionSecret}"));
+            SqliteMigrationRunner runnerAbandoned = new(harness.Options, harness.ConnectionFactory, failingAbandonedLock);
+            SqliteUnitOfWorkFactory abandonedFactory = new(
+                harness.Options,
+                harness.ConnectionFactory,
+                failingAbandonedLock,
+                runnerAbandoned,
+                TimeSpan.FromSeconds(5),
+                telemetryLogger);
+
+            AggregateException abandonedAgg = await Assert.ThrowsAsync<AggregateException>(
+                () => abandonedFactory.CreateRegistryUnitOfWorkAsync());
+            Assert.Equal(2, abandonedAgg.InnerExceptions.Count);
+            WorkspaceLockUnavailableException abandonedPrimary = Assert.IsType<WorkspaceLockUnavailableException>(abandonedAgg.InnerExceptions[0]);
+            Assert.Contains("abandoned OS mutex", abandonedPrimary.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.IsType<WorkspaceLockUnavailableException>(abandonedAgg.InnerExceptions[1]);
+
+            await using IWorkspaceLockHandle recover = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+            Assert.True(recover.WasAbandoned);
+        }
+
+        // 3. Also trigger UoW EventId 2005 cleanup warning with sentinel secret inside raw exception messages.
+        await using (IWorkspaceLockHandle uowLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            SqliteUnitOfWork uow = new(
+                harness.ConnectionFactory,
+                DatabaseKind.Registry,
+                companyId: null,
+                harness.WorkspaceLock,
+                uowLock,
+                ownsLockHandle: false,
+                telemetryLogger.CreateLogger<SqliteUnitOfWork>(),
+                new UnitOfWorkCleanupHooks(
+                    RollbackTransactionAsync: async (tx, ct) =>
+                    {
+                        await tx.RollbackAsync(ct);
+                        throw new IOException($"RollbackErr {sentinelRawExceptionSecret}");
+                    },
+                    DisposeConnectionAsync: async conn =>
+                    {
+                        await conn.DisposeAsync();
+                        throw new IOException($"ConnErr {sentinelRawExceptionSecret} {harness.WorkspaceRoot}");
+                    }));
+
+            await uow.BeginImmediateAsync();
+            await Assert.ThrowsAsync<AggregateException>(() => uow.DisposeAsync().AsTask());
+        }
+
+        // Verify sanitized cleanup warning events (2054 and 2005) were logged with ZERO sensitive leaks.
+        IReadOnlyList<string> logs = telemetryLogger.Entries;
+        Assert.Contains(logs, static entry => entry.Contains("[2054]", StringComparison.Ordinal));
+        Assert.Contains(logs, static entry => entry.Contains("[2005]", StringComparison.Ordinal));
+
+        foreach (string entry in logs)
+        {
+            Assert.DoesNotContain(sentinelRawExceptionSecret, entry, StringComparison.Ordinal);
+            Assert.DoesNotContain(sentinelSqlText, entry, StringComparison.Ordinal);
+            Assert.DoesNotContain(harness.WorkspaceRoot, entry, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("AggregateException", entry, StringComparison.Ordinal);
+        }
+    }
+
     private static async Task AssertReadWritePragmasAsync(SqliteConnection connection)
     {
         Assert.Equal("wal", await ExecuteRawScalarStringAsync(connection, "PRAGMA journal_mode;"), StringComparer.OrdinalIgnoreCase);
@@ -1119,8 +1710,11 @@ public sealed partial class PersistenceFoundationTests
         Assert.True(handle.IsHeld);
     }
 
-    private static void CreateAbandonedWorkspaceMutex(string mutexName)
+    private static Mutex CreateAbandonedWorkspaceMutex(string mutexName)
     {
+        // Hold a non-owning kernel handle alive across GC so Windows preserves the named mutex's
+        // WAIT_ABANDONED state deterministically even if GC finalizes the abandoner thread's handle.
+        Mutex keepAliveHandle = new(initiallyOwned: false, name: mutexName);
         ManualResetEventSlim acquired = new(false);
         Thread abandoner = new(() =>
         {
@@ -1145,6 +1739,7 @@ public sealed partial class PersistenceFoundationTests
         Assert.True(acquired.Wait(TimeSpan.FromSeconds(5)));
         abandoner.Join();
         acquired.Dispose();
+        return keepAliveHandle;
     }
 
     private static async Task CreateEmptyDatabaseFileAsync(string path)
@@ -1295,6 +1890,51 @@ public sealed partial class PersistenceFoundationTests
             {
                 string formatted = formatter(state, exception);
                 entries.Enqueue($"[{logLevel}][{categoryName}][{eventId.Id}] {formatted}");
+            }
+        }
+    }
+
+    private sealed class ThrowingOnEventLoggerFactory(int targetEventId, Exception exceptionToThrow) : ILoggerFactory
+    {
+        private readonly ConcurrentQueue<string> _entries = new();
+
+        public IReadOnlyList<string> Entries => [.. _entries];
+
+        public void AddProvider(ILoggerProvider provider)
+        {
+        }
+
+        public ILogger CreateLogger(string categoryName) =>
+            new ThrowingCapturingLogger(_entries, categoryName, targetEventId, exceptionToThrow);
+
+        public void Dispose()
+        {
+        }
+
+        private sealed class ThrowingCapturingLogger(
+            ConcurrentQueue<string> entries,
+            string categoryName,
+            int targetEventId,
+            Exception exceptionToThrow) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state)
+                where TState : notnull => null;
+
+            public bool IsEnabled(LogLevel logLevel) => true;
+
+            public void Log<TState>(
+                LogLevel logLevel,
+                EventId eventId,
+                TState state,
+                Exception? exception,
+                Func<TState, Exception?, string> formatter)
+            {
+                string formatted = formatter(state, exception);
+                entries.Enqueue($"[{logLevel}][{categoryName}][{eventId.Id}] {formatted}");
+                if (eventId.Id == targetEventId)
+                {
+                    throw exceptionToThrow;
+                }
             }
         }
     }

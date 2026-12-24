@@ -1,7 +1,9 @@
+using System.Runtime.ExceptionServices;
 using LedgerDesk.Application.Abstractions;
 using LedgerDesk.Domain.Common;
 using LedgerDesk.Persistence.Configuration;
 using LedgerDesk.Persistence.Connections;
+using LedgerDesk.Persistence.Execution;
 using LedgerDesk.Persistence.Security;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
@@ -30,6 +32,7 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
     private readonly TimeSpan _lockTimeout;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<SqliteUnitOfWorkFactory> _logger;
+    private readonly Func<SqliteConnection, ValueTask>? _disposeConnectionOnFailureAsync;
 
     public SqliteUnitOfWorkFactory(
         SqliteWorkspaceOptions options,
@@ -37,7 +40,14 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
         IWorkspaceLock workspaceLock,
         ISchemaMigrationRunner migrationRunner,
         ILoggerFactory? loggerFactory = null)
-        : this(options, connectionFactory, workspaceLock, migrationRunner, DefaultLockTimeout, loggerFactory)
+        : this(
+            options,
+            connectionFactory,
+            workspaceLock,
+            migrationRunner,
+            DefaultLockTimeout,
+            loggerFactory,
+            disposeConnectionOnFailureAsync: null)
     {
     }
 
@@ -47,7 +57,8 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
         IWorkspaceLock workspaceLock,
         ISchemaMigrationRunner migrationRunner,
         TimeSpan lockTimeout,
-        ILoggerFactory? loggerFactory = null)
+        ILoggerFactory? loggerFactory = null,
+        Func<SqliteConnection, ValueTask>? disposeConnectionOnFailureAsync = null)
     {
         _options = Guard.NotNull(options);
         _connectionFactory = Guard.NotNull(connectionFactory);
@@ -65,6 +76,7 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
         _lockTimeout = lockTimeout;
         _loggerFactory = loggerFactory ?? NullLoggerFactory.Instance;
         _logger = _loggerFactory.CreateLogger<SqliteUnitOfWorkFactory>();
+        _disposeConnectionOnFailureAsync = disposeConnectionOnFailureAsync;
     }
 
     public async Task<IUnitOfWork> CreateRegistryUnitOfWorkAsync(CancellationToken cancellationToken = default)
@@ -85,9 +97,15 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
                 ownsLockHandle: true,
                 _loggerFactory.CreateLogger<SqliteUnitOfWork>());
         }
-        catch
+        catch (Exception primaryFailure)
         {
-            await ownedLock.DisposeAsync().ConfigureAwait(false);
+            await CleanupOnCreationFailureAsync(
+                    DatabaseKind.Registry,
+                    "CreateRegistryUnitOfWork",
+                    connection: null,
+                    ownedLock,
+                    primaryFailure)
+                .ConfigureAwait(false);
             throw;
         }
     }
@@ -133,9 +151,15 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
                 ownsLockHandle: true,
                 _loggerFactory.CreateLogger<SqliteUnitOfWork>());
         }
-        catch
+        catch (Exception primaryFailure)
         {
-            await ownedLock.DisposeAsync().ConfigureAwait(false);
+            await CleanupOnCreationFailureAsync(
+                    DatabaseKind.Company,
+                    "CreateCompanyUnitOfWork",
+                    connection: null,
+                    ownedLock,
+                    primaryFailure)
+                .ConfigureAwait(false);
             throw;
         }
     }
@@ -187,14 +211,15 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
                 connection,
                 ownedLock);
         }
-        catch
+        catch (Exception primaryFailure)
         {
-            if (connection is not null)
-            {
-                await connection.DisposeAsync().ConfigureAwait(false);
-            }
-
-            await ownedLock.DisposeAsync().ConfigureAwait(false);
+            await CleanupOnCreationFailureAsync(
+                    DatabaseKind.Registry,
+                    "OpenRegistryReadOnlySession",
+                    connection,
+                    ownedLock,
+                    primaryFailure)
+                .ConfigureAwait(false);
             throw;
         }
     }
@@ -214,13 +239,26 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
         SqliteConnection connection = await _connectionFactory
             .OpenRegistryReadOnlyConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
-
-        LogReadOnlySessionOpened(_logger, DatabaseKind.Registry, ownsLock: false);
-        return new SqliteLockedReadOnlySession(
-            DatabaseKind.Registry,
-            companyId: null,
-            connection,
-            ownedLockHandle: null);
+        try
+        {
+            LogReadOnlySessionOpened(_logger, DatabaseKind.Registry, ownsLock: false);
+            return new SqliteLockedReadOnlySession(
+                DatabaseKind.Registry,
+                companyId: null,
+                connection,
+                ownedLockHandle: null);
+        }
+        catch (Exception primaryFailure)
+        {
+            await CleanupOnCreationFailureAsync(
+                    DatabaseKind.Registry,
+                    "OpenRegistryReadOnlySession",
+                    connection,
+                    ownedLock: null,
+                    primaryFailure)
+                .ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>
@@ -251,14 +289,15 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
                 connection,
                 ownedLock);
         }
-        catch
+        catch (Exception primaryFailure)
         {
-            if (connection is not null)
-            {
-                await connection.DisposeAsync().ConfigureAwait(false);
-            }
-
-            await ownedLock.DisposeAsync().ConfigureAwait(false);
+            await CleanupOnCreationFailureAsync(
+                    DatabaseKind.Company,
+                    "OpenCompanyReadOnlySession",
+                    connection,
+                    ownedLock,
+                    primaryFailure)
+                .ConfigureAwait(false);
             throw;
         }
     }
@@ -282,13 +321,26 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
         SqliteConnection connection = await _connectionFactory
             .OpenCompanyReadOnlyConnectionAsync(validatedCompanyId, cancellationToken)
             .ConfigureAwait(false);
-
-        LogReadOnlySessionOpened(_logger, DatabaseKind.Company, ownsLock: false);
-        return new SqliteLockedReadOnlySession(
-            DatabaseKind.Company,
-            validatedCompanyId,
-            connection,
-            ownedLockHandle: null);
+        try
+        {
+            LogReadOnlySessionOpened(_logger, DatabaseKind.Company, ownsLock: false);
+            return new SqliteLockedReadOnlySession(
+                DatabaseKind.Company,
+                validatedCompanyId,
+                connection,
+                ownedLockHandle: null);
+        }
+        catch (Exception primaryFailure)
+        {
+            await CleanupOnCreationFailureAsync(
+                    DatabaseKind.Company,
+                    "OpenCompanyReadOnlySession",
+                    connection,
+                    ownedLock: null,
+                    primaryFailure)
+                .ConfigureAwait(false);
+            throw;
+        }
     }
 
     private async Task<IWorkspaceLockHandle> AcquireNonAbandonedLockAsync(CancellationToken cancellationToken)
@@ -299,13 +351,82 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
 
         if (lockHandle.WasAbandoned)
         {
-            await lockHandle.DisposeAsync().ConfigureAwait(false);
-            throw new WorkspaceLockUnavailableException(
+            WorkspaceLockUnavailableException abandonedFailure = new(
                 $"Workspace lock for '{_options.WorkspaceRootDirectory}' was acquired from an abandoned OS mutex. " +
                 "Crash recovery must complete and acknowledge recovery before runtime database sessions can be opened.");
+
+            await CleanupOnCreationFailureAsync(
+                    databaseKind: null,
+                    "AcquireNonAbandonedLock",
+                    connection: null,
+                    lockHandle,
+                    abandonedFailure)
+                .ConfigureAwait(false);
         }
 
         return lockHandle;
+    }
+
+    private async Task CleanupOnCreationFailureAsync(
+        DatabaseKind? databaseKind,
+        string operationName,
+        SqliteConnection? connection,
+        IWorkspaceLockHandle? ownedLock,
+        Exception primaryFailure)
+    {
+        List<Exception> cleanupFailures = [];
+
+        // Step 1: Close connection first (if opened); failure MUST NOT prevent releasing the owned lock.
+        if (connection is not null)
+        {
+            try
+            {
+                if (_disposeConnectionOnFailureAsync is not null)
+                {
+                    await _disposeConnectionOnFailureAsync(connection).ConfigureAwait(false);
+                }
+                else
+                {
+                    await connection.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            catch (SqliteException sqliteEx)
+            {
+                cleanupFailures.Add(SqliteExceptionTranslator.Translate(
+                    sqliteEx,
+                    databaseKind,
+                    "SessionCreationConnectionCleanup"));
+            }
+            catch (Exception connEx)
+            {
+                cleanupFailures.Add(connEx);
+            }
+        }
+
+        // Step 2: Always release owned workspace lock after connection cleanup.
+        if (ownedLock is not null)
+        {
+            try
+            {
+                await ownedLock.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception lockEx)
+            {
+                cleanupFailures.Add(lockEx);
+            }
+        }
+
+        // Step 3: Preserve primary failure unchanged if cleanup succeeded, or compose AggregateException
+        // with primaryFailure at index 0 and all sanitized cleanup failures preserved in order.
+        if (cleanupFailures.Count == 0)
+        {
+            ExceptionDispatchInfo.Capture(primaryFailure).Throw();
+        }
+
+        LogCreationCleanupFailures(_logger, databaseKind, operationName, cleanupFailures.Count);
+        throw new AggregateException(
+            "Database session creation failed and additional cleanup errors occurred.",
+            [primaryFailure, .. cleanupFailures]);
     }
 
     private void ValidateHeldWorkspaceLock(IWorkspaceLockHandle heldWorkspaceLock)
@@ -394,5 +515,14 @@ public sealed partial class SqliteUnitOfWorkFactory : IUnitOfWorkFactory
         DatabaseKind databaseKind,
         int currentVersion,
         int requiredVersion);
-}
 
+    [LoggerMessage(
+        EventId = 2054,
+        Level = LogLevel.Warning,
+        Message = "Database session creation cleanup encountered failures. DatabaseKind={DatabaseKind}, Operation={OperationName}, CleanupFailureCount={CleanupFailureCount}")]
+    private static partial void LogCreationCleanupFailures(
+        ILogger logger,
+        DatabaseKind? databaseKind,
+        string operationName,
+        int cleanupFailureCount);
+}

@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using LedgerDesk.Application.Abstractions;
 using LedgerDesk.Domain.Common;
 using LedgerDesk.Persistence.Configuration;
+using LedgerDesk.Persistence.Execution;
 using LedgerDesk.Persistence.Security;
 using Microsoft.Data.Sqlite;
 
@@ -26,10 +28,22 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         "PRAGMA temp_store = MEMORY;";
 
     private readonly SqliteWorkspaceOptions _options;
+    private readonly Func<SqliteConnection, CancellationToken, Task>? _onAfterOpenAsync;
+    private readonly Func<SqliteConnection, ValueTask>? _disposeConnectionOnFailureAsync;
 
     public SqliteConnectionFactory(SqliteWorkspaceOptions options)
+        : this(options, onAfterOpenAsync: null, disposeConnectionOnFailureAsync: null)
+    {
+    }
+
+    internal SqliteConnectionFactory(
+        SqliteWorkspaceOptions options,
+        Func<SqliteConnection, CancellationToken, Task>? onAfterOpenAsync = null,
+        Func<SqliteConnection, ValueTask>? disposeConnectionOnFailureAsync = null)
     {
         _options = Guard.NotNull(options);
+        _onAfterOpenAsync = onAfterOpenAsync;
+        _disposeConnectionOnFailureAsync = disposeConnectionOnFailureAsync;
     }
 
     public WorkspacePathGuard PathGuard => _options.PathGuard;
@@ -52,7 +66,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
     public Task<SqliteConnection> OpenRegistryConnectionAsync(CancellationToken cancellationToken = default)
     {
         string registryPath = _options.PathGuard.GetRegistryDatabasePath();
-        return OpenReadWriteValidatedAsync(registryPath, createIfMissing: true, cancellationToken);
+        return OpenReadWriteValidatedAsync(registryPath, createIfMissing: true, DatabaseKind.Registry, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenCompanyConnectionAsync(
@@ -60,7 +74,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         CancellationToken cancellationToken = default)
     {
         string companyPath = _options.PathGuard.GetCompanyDatabasePath(companyId);
-        return OpenReadWriteValidatedAsync(companyPath, createIfMissing: true, cancellationToken);
+        return OpenReadWriteValidatedAsync(companyPath, createIfMissing: true, DatabaseKind.Company, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenExistingRegistryWriteConnectionAsync(
@@ -76,7 +90,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
                 message: "Registry database does not exist; run schema migrations before opening a write connection.");
         }
 
-        return OpenReadWriteValidatedAsync(registryPath, createIfMissing: false, cancellationToken);
+        return OpenReadWriteValidatedAsync(registryPath, createIfMissing: false, DatabaseKind.Registry, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenExistingCompanyWriteConnectionAsync(
@@ -93,7 +107,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
                 message: "Company database does not exist; run schema migrations before opening a write connection.");
         }
 
-        return OpenReadWriteValidatedAsync(companyPath, createIfMissing: false, cancellationToken);
+        return OpenReadWriteValidatedAsync(companyPath, createIfMissing: false, DatabaseKind.Company, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenConnectionAsync(
@@ -101,7 +115,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         CancellationToken cancellationToken = default)
     {
         string validatedPath = _options.PathGuard.ValidateCanonicalDatabasePath(databasePath);
-        return OpenReadWriteValidatedAsync(validatedPath, createIfMissing: true, cancellationToken);
+        return OpenReadWriteValidatedAsync(validatedPath, createIfMissing: true, databaseKind: null, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenRegistryReadOnlyConnectionAsync(CancellationToken cancellationToken = default)
@@ -116,7 +130,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
                 message: "Registry database does not exist; run schema migrations before opening a read-only connection.");
         }
 
-        return OpenReadOnlyValidatedAsync(registryPath, cancellationToken);
+        return OpenReadOnlyValidatedAsync(registryPath, DatabaseKind.Registry, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenCompanyReadOnlyConnectionAsync(
@@ -133,7 +147,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
                 message: "Company database does not exist; run schema migrations before opening a read-only connection.");
         }
 
-        return OpenReadOnlyValidatedAsync(companyPath, cancellationToken);
+        return OpenReadOnlyValidatedAsync(companyPath, DatabaseKind.Company, cancellationToken);
     }
 
     public Task<SqliteConnection> OpenReadOnlyVerificationConnectionAsync(
@@ -148,7 +162,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
                 validatedPath);
         }
 
-        return OpenReadOnlyValidatedAsync(validatedPath, cancellationToken);
+        return OpenReadOnlyValidatedAsync(validatedPath, databaseKind: null, cancellationToken);
     }
 
     public void ClearPool(string databasePath)
@@ -163,6 +177,7 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
     private async Task<SqliteConnection> OpenReadWriteValidatedAsync(
         string validatedPath,
         bool createIfMissing,
+        DatabaseKind? databaseKind,
         CancellationToken cancellationToken)
     {
         if (createIfMissing)
@@ -184,6 +199,11 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+
+            if (_onAfterOpenAsync is not null)
+            {
+                await _onAfterOpenAsync(connection, cancellationToken).ConfigureAwait(false);
+            }
 
             await using (SqliteCommand timeoutCommand = connection.CreateCommand())
             {
@@ -213,15 +233,16 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
 
             return connection;
         }
-        catch
+        catch (Exception primaryFailure)
         {
-            await connection.DisposeAsync().ConfigureAwait(false);
+            await DisposeConnectionOnInitFailureAsync(connection, databaseKind, primaryFailure).ConfigureAwait(false);
             throw;
         }
     }
 
-    private static async Task<SqliteConnection> OpenReadOnlyValidatedAsync(
+    private async Task<SqliteConnection> OpenReadOnlyValidatedAsync(
         string validatedPath,
+        DatabaseKind? databaseKind,
         CancellationToken cancellationToken)
     {
         // Non-pooled, strictly ReadOnly, NEVER immutable=1 (which would ignore uncheckpointed -wal frames),
@@ -239,17 +260,53 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
+            if (_onAfterOpenAsync is not null)
+            {
+                await _onAfterOpenAsync(connection, cancellationToken).ConfigureAwait(false);
+            }
+
             await using SqliteCommand pragmaCommand = connection.CreateCommand();
             pragmaCommand.CommandText = ReadOnlyVerificationPragmas;
             await pragmaCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
             return connection;
         }
-        catch
+        catch (Exception primaryFailure)
         {
-            await connection.DisposeAsync().ConfigureAwait(false);
+            await DisposeConnectionOnInitFailureAsync(connection, databaseKind, primaryFailure).ConfigureAwait(false);
             throw;
         }
+    }
+
+    private async Task DisposeConnectionOnInitFailureAsync(
+        SqliteConnection connection,
+        DatabaseKind? databaseKind,
+        Exception primaryFailure)
+    {
+        try
+        {
+            if (_disposeConnectionOnFailureAsync is not null)
+            {
+                await _disposeConnectionOnFailureAsync(connection).ConfigureAwait(false);
+            }
+            else
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        catch (Exception disposeFailure)
+        {
+            Exception sanitizedDisposeFailure = disposeFailure is SqliteException sqliteEx
+                ? SqliteExceptionTranslator.Translate(sqliteEx, databaseKind, "ConnectionInitCleanup")
+                : disposeFailure;
+
+            throw new AggregateException(
+                "SQLite connection initialization failed and connection disposal also failed.",
+                primaryFailure,
+                sanitizedDisposeFailure);
+        }
+
+        ExceptionDispatchInfo.Capture(primaryFailure).Throw();
     }
 
     private static void ClearSinglePool(string validatedPath, SqliteOpenMode openMode)
