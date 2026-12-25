@@ -382,6 +382,48 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
     }
 
     [Fact]
+    public void SqlEnumCodec_GetAllowedSqlValues_ReturnsCachedReadOnlyCollection_RejectingDowncastAndMutation()
+    {
+        IReadOnlyCollection<string> firstPaymentModes = SqlEnumCodec.GetAllowedSqlValues<PaymentMode>();
+        IReadOnlyCollection<string> secondPaymentModes = SqlEnumCodec.GetAllowedSqlValues<PaymentMode>();
+        IReadOnlyCollection<string> firstRegimes = SqlEnumCodec.GetAllowedSqlValues<StatutoryRegime>();
+        IReadOnlyCollection<string> secondRegimes = SqlEnumCodec.GetAllowedSqlValues<StatutoryRegime>();
+
+        // 1. Cannot be downcast to a mutable array
+        Assert.False(firstPaymentModes is string[]);
+        Assert.False(firstPaymentModes is Array);
+        Assert.False(firstRegimes is string[]);
+        Assert.False(firstRegimes is Array);
+
+        // 2. Mutation through IList<string> / ICollection<string> is strictly rejected
+        IList<string> paymentModeList = Assert.IsAssignableFrom<IList<string>>(firstPaymentModes);
+        Assert.True(paymentModeList.IsReadOnly);
+        Assert.Throws<NotSupportedException>(() => paymentModeList[0] = "Mutated");
+        Assert.Throws<NotSupportedException>(() => paymentModeList.Add("Cheque"));
+        Assert.Throws<NotSupportedException>(() => paymentModeList.Remove("UPI"));
+        Assert.Throws<NotSupportedException>(() => paymentModeList.Clear());
+
+        IList<string> regimeList = Assert.IsAssignableFrom<IList<string>>(firstRegimes);
+        Assert.True(regimeList.IsReadOnly);
+        Assert.Throws<NotSupportedException>(() => regimeList[0] = "MUTATED_REGIME");
+        Assert.Throws<NotSupportedException>(() => regimeList.Add("IT_ACT_2099"));
+
+        // 3. Repeated calls return the exact same cached, unchanged collection
+        Assert.Same(firstPaymentModes, secondPaymentModes);
+        Assert.Same(firstRegimes, secondRegimes);
+        Assert.Equal(["Cash", "BankTransfer", "UPI", "Card", "SettlementAdjustment"], secondPaymentModes);
+        Assert.Equal(["IT_ACT_1961", "IT_ACT_2025"], secondRegimes);
+
+        // 4. ToSql, FromSql, and TryFromSql remain completely unaffected
+        Assert.Equal("UPI", SqlEnumCodec.ToSql(PaymentMode.Upi));
+        Assert.Equal(PaymentMode.Upi, SqlEnumCodec.FromSql<PaymentMode>("UPI"));
+        Assert.True(SqlEnumCodec.TryFromSql("UPI", out PaymentMode parsedMode));
+        Assert.Equal(PaymentMode.Upi, parsedMode);
+        Assert.Equal("IT_ACT_1961", SqlEnumCodec.ToSql(StatutoryRegime.ItAct1961));
+        Assert.Equal(StatutoryRegime.ItAct2025, SqlEnumCodec.FromSql<StatutoryRegime>("IT_ACT_2025"));
+    }
+
+    [Fact]
     public void SqlEnumCodec_AndCompanySchemaCheckConstraints_HaveZeroDrift_AccountingForApprovedColumnSubsets()
     {
         string repoRoot = LocateRepositoryRoot();

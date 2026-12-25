@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using System.Collections.ObjectModel;
 using LedgerDesk.Domain.Accounting;
 
 namespace LedgerDesk.Persistence.Mapping;
@@ -20,7 +21,7 @@ public static class SqlEnumCodec
     {
         private readonly FrozenDictionary<TEnum, string> _toSql;
         private readonly FrozenDictionary<string, TEnum> _fromSql;
-        private readonly string[] _allowedValues;
+        private readonly ReadOnlyCollection<string> _allowedValues;
 
         public EnumMap((TEnum Value, string SqlLiteral)[] pairs)
         {
@@ -53,7 +54,7 @@ public static class SqlEnumCodec
 
             _toSql = toSql.ToFrozenDictionary();
             _fromSql = fromSql.ToFrozenDictionary(StringComparer.Ordinal);
-            _allowedValues = [.. allowed];
+            _allowedValues = Array.AsReadOnly(allowed.ToArray());
         }
 
         public IReadOnlyCollection<string> AllowedSqlValues => _allowedValues;
