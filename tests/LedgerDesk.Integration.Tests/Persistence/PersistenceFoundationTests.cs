@@ -442,11 +442,12 @@ public sealed partial class PersistenceFoundationTests
             Assert.Equal(DatabaseKind.Company, roSession.DatabaseKind);
             Assert.Equal(CompanyId, roSession.CompanyId);
 
+            long expectedCompanyVersion = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company).Count;
             long version = await harness.Executor.ExecuteScalarAsync<long>(
                 roSession,
                 "ReadCompanySchemaVersion",
                 "SELECT MAX(version) FROM schema_migrations;");
-            Assert.Equal(1L, version);
+            Assert.Equal(expectedCompanyVersion, version);
 
             await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(
                 () => harness.WorkspaceLock.AcquireAsync(TimeSpan.FromMilliseconds(100)));
@@ -490,8 +491,9 @@ public sealed partial class PersistenceFoundationTests
 
             await using (SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenCompanyReadOnlySessionAsync(CompanyId, heldLock))
             {
+                long expectedCompanyMigrationCount = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company).Count;
                 long count = await harness.Executor.ExecuteScalarAsync<long>(ro, "ProbeCompany", "SELECT COUNT(*) FROM schema_migrations;");
-                Assert.Equal(1L, count);
+                Assert.Equal(expectedCompanyMigrationCount, count);
             }
 
             Assert.True(heldLock.IsHeld);
