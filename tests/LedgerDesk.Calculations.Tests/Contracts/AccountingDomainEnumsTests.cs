@@ -59,6 +59,11 @@ public sealed class AccountingDomainEnumsTests
         Assert.Equal(10, Enum.GetValues<DocumentSeriesType>().Length);
         Assert.Equal(2, Enum.GetValues<DocumentSeriesResetPolicy>().Length);
         Assert.Equal(3, Enum.GetValues<PartyRole>().Length);
+
+        // P9.3c-2 Ledger Enums (DEC-P93C-03, DEC-P93C-06)
+        Assert.Equal(4, Enum.GetValues<StockMovementSourceType>().Length);
+        Assert.Equal(8, Enum.GetValues<JournalEntrySourceType>().Length);
+        Assert.Equal(3, Enum.GetValues<WithholdingEventStatus>().Length);
     }
 }
 

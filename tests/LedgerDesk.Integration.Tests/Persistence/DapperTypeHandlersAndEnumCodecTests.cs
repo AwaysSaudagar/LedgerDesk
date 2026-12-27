@@ -272,14 +272,15 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
     }
 
     [Fact]
-    public void SqlEnumCodec_RoundTripsAll42ApprovedEnums_168Members_AndEnforcesStrictValidation()
+    public void SqlEnumCodec_RoundTripsAll45ApprovedEnums_183Members_AndEnforcesStrictValidation()
     {
-        Assert.Equal(42, SqlEnumCodec.SupportedEnumTypes.Count);
+        Assert.Equal(45, SqlEnumCodec.SupportedEnumTypes.Count);
 
         int totalVerifiedMembers = 0;
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StockMovementType>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StockAllocationKind>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StockCostingMethod>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StockMovementSourceType>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<GstRegistrationType>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<SupplyClassification>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<GstTaxType>();
@@ -297,10 +298,12 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<AccountNormalSide>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<JournalPostingAction>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<JournalStatus>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<JournalEntrySourceType>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<FinancialYearStatus>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StatutoryRegime>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingTaxKind>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingEventKind>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingEventStatus>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingSourceEventKind>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingTriggerEventType>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingThresholdType>();
@@ -320,7 +323,7 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<DocumentSeriesResetPolicy>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<PartyRole>();
 
-        Assert.Equal(168, totalVerifiedMembers);
+        Assert.Equal(183, totalVerifiedMembers);
 
         // Explicit verification of all 8 enums whose SQLite literals differ from C# identifiers
         Assert.Equal("FIFO", SqlEnumCodec.ToSql(StockCostingMethod.Fifo));
@@ -340,6 +343,15 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
         Assert.Throws<ArgumentOutOfRangeException>(() => SqlEnumCodec.ToSql((PaymentMode)999));
         Assert.Throws<ArgumentOutOfRangeException>(() => SqlEnumCodec.ToSql((VoucherType)(-1)));
         Assert.Throws<ArgumentOutOfRangeException>(() => SqlEnumCodec.ToSqlOrNull<PaymentMode>((PaymentMode)42));
+        Assert.Throws<ArgumentOutOfRangeException>(() => SqlEnumCodec.ToSql((StockMovementSourceType)99));
+        Assert.Throws<ArgumentOutOfRangeException>(() => SqlEnumCodec.ToSql((JournalEntrySourceType)99));
+        Assert.Throws<ArgumentOutOfRangeException>(() => SqlEnumCodec.ToSql((WithholdingEventStatus)99));
+
+        // Wrong-case / unknown literals rejected for P9.3c-2 enums (DEC-P93C-03, DEC-P93C-06)
+        Assert.Throws<FormatException>(() => SqlEnumCodec.FromSql<StockMovementSourceType>("itemopening"));
+        Assert.Throws<FormatException>(() => SqlEnumCodec.FromSql<JournalEntrySourceType>("manualjournal"));
+        Assert.Throws<FormatException>(() => SqlEnumCodec.FromSql<WithholdingEventStatus>("posted"));
+        Assert.Throws<FormatException>(() => SqlEnumCodec.FromSql<WithholdingEventStatus>("Cancelled"));
 
         // Unknown and wrong-case persisted literals rejected (strict StringComparer.Ordinal, no silent fallback)
         foreach (string invalidMode in new[] { "Cheque", "upi", "Upi", " UPI ", "cash", "", "   " })
@@ -435,14 +447,11 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
 
         Dictionary<string, HashSet<string>> schemaColumns = ExtractColumnLevelTextCheckInConstraints(companySql);
 
-        // Explicitly account for the 2 remaining deferred schema-only columns (P9.3c-2)
-        HashSet<string> deferredSchemaColumns = new(StringComparer.Ordinal)
-        {
-            "stock_movements.source_type",
-            "journal_entries.source_type"
-        };
+        // All 58 company-schema.sql CHECK IN columns are now mapped (0 deferred after P9.3c-2)
+        HashSet<string> deferredSchemaColumns = new(StringComparer.Ordinal);
+        Assert.Empty(deferredSchemaColumns);
 
-        // Explicit mapping of all 56 persisted company-schema.sql columns -> (EnumType, AllowedSqlValues, ApprovedExcludedValues)
+        // Explicit mapping of all 58 persisted company-schema.sql columns -> (EnumType, AllowedSqlValues, ApprovedExcludedValues)
         (string ColumnKey, Type EnumType, IReadOnlyCollection<string> CodecValues, string[] ApprovedColumnExclusions)[] columnMappings =
         [
             ("company_settings.value_type", typeof(CompanySettingValueType), SqlEnumCodec.GetAllowedSqlValues<CompanySettingValueType>(), []),
@@ -489,7 +498,9 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
             ("payments.payment_mode", typeof(PaymentMode), SqlEnumCodec.GetAllowedSqlValues<PaymentMode>(), []),
             ("payments.status", typeof(DocumentStatus), SqlEnumCodec.GetAllowedSqlValues<DocumentStatus>(), []),
             ("stock_movements.movement_type", typeof(StockMovementType), SqlEnumCodec.GetAllowedSqlValues<StockMovementType>(), []),
+            ("stock_movements.source_type", typeof(StockMovementSourceType), SqlEnumCodec.GetAllowedSqlValues<StockMovementSourceType>(), []),
             ("stock_lot_allocations.allocation_kind", typeof(StockAllocationKind), SqlEnumCodec.GetAllowedSqlValues<StockAllocationKind>(), []),
+            ("journal_entries.source_type", typeof(JournalEntrySourceType), SqlEnumCodec.GetAllowedSqlValues<JournalEntrySourceType>(), []),
             ("journal_entries.posting_action", typeof(JournalPostingAction), SqlEnumCodec.GetAllowedSqlValues<JournalPostingAction>(), []),
             ("journal_entries.status", typeof(JournalStatus), SqlEnumCodec.GetAllowedSqlValues<JournalStatus>(), []),
             ("withholding_events.tax_kind", typeof(WithholdingTaxKind), SqlEnumCodec.GetAllowedSqlValues<WithholdingTaxKind>(), []),
@@ -497,13 +508,13 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
             ("withholding_events.source_event_kind", typeof(WithholdingSourceEventKind), SqlEnumCodec.GetAllowedSqlValues<WithholdingSourceEventKind>(), []),
             ("withholding_events.statutory_regime_snapshot", typeof(StatutoryRegime), SqlEnumCodec.GetAllowedSqlValues<StatutoryRegime>(), []),
             ("withholding_events.pan_condition_snapshot", typeof(PanCondition), SqlEnumCodec.GetAllowedSqlValues<PanCondition>(), []),
-            ("withholding_events.status", typeof(JournalStatus), SqlEnumCodec.GetAllowedSqlValues<JournalStatus>(), []),
+            ("withholding_events.status", typeof(WithholdingEventStatus), SqlEnumCodec.GetAllowedSqlValues<WithholdingEventStatus>(), []),
             ("bank_transfers.status", typeof(DocumentStatus), SqlEnumCodec.GetAllowedSqlValues<DocumentStatus>(), []),
             ("stock_adjustments.status", typeof(DocumentStatus), SqlEnumCodec.GetAllowedSqlValues<DocumentStatus>(), []),
             ("stock_adjustment_lines.costing_method", typeof(StockCostingMethod), SqlEnumCodec.GetAllowedSqlValues<StockCostingMethod>(), [])
         ];
 
-        Assert.Equal(56, columnMappings.Length);
+        Assert.Equal(58, columnMappings.Length);
         Assert.Equal(58, schemaColumns.Count);
 
         // Verify every column in company-schema.sql is accounted for (mapped or explicitly deferred)

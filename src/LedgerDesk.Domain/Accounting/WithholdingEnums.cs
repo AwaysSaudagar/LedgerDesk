@@ -29,6 +29,17 @@ public enum WithholdingEventKind
 }
 
 /// <summary>
+/// Dedicated statutory withholding event lifecycle status for <c>withholding_events.status</c>,
+/// strictly independent of <see cref="JournalStatus"/> (<c>company-schema.sql</c>, <c>DEC-P93C-06</c>).
+/// </summary>
+public enum WithholdingEventStatus
+{
+    Draft = 0,
+    Posted = 1,
+    Reversed = 2
+}
+
+/// <summary>
 /// Commercial/accounting source event triggering a withholding record (<c>company-schema.sql</c>, <c>TAX-SPEC-7.5.3 §4</c>).
 /// </summary>
 public enum WithholdingSourceEventKind

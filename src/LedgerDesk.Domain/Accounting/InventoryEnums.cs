@@ -37,3 +37,15 @@ public enum StockCostingMethod
     ExplicitUnitCost = 1
 }
 
+/// <summary>
+/// Persisted source aggregate classification for <c>stock_movements.source_type</c>
+/// (<c>company-schema.sql</c>, <c>DEC-P93C-03</c>).
+/// </summary>
+public enum StockMovementSourceType
+{
+    ItemOpening = 0,
+    Voucher = 1,
+    StockAdjustment = 2,
+    Reversal = 3
+}
+

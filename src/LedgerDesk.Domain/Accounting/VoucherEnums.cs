@@ -114,6 +114,22 @@ public enum JournalStatus
 }
 
 /// <summary>
+/// Persisted source aggregate classification for <c>journal_entries.source_type</c>
+/// (<c>company-schema.sql</c>, <c>DEC-P93C-03</c>).
+/// </summary>
+public enum JournalEntrySourceType
+{
+    OpeningBalance = 0,
+    Voucher = 1,
+    Payment = 2,
+    BankTransfer = 3,
+    StockAdjustment = 4,
+    WithholdingEvent = 5,
+    ManualJournal = 6,
+    Reversal = 7
+}
+
+/// <summary>
 /// Financial year lock status (<c>company-schema.sql</c>).
 /// </summary>
 public enum FinancialYearStatus

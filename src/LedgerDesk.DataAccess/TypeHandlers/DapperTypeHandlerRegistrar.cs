@@ -5,8 +5,8 @@ namespace LedgerDesk.DataAccess.TypeHandlers;
 
 /// <summary>
 /// Thread-safe, idempotent one-time registrar binding all LedgerDesk numeric, date/timestamp,
-/// and 42 persisted <see cref="LedgerDesk.Domain.Accounting"/> enum Dapper type handlers
-/// (<c>DEC-P93B1-01</c>, <c>DEC-P93B1-02</c>, <c>DEC-P93B3-02</c>).
+/// and 45 persisted <see cref="LedgerDesk.Domain.Accounting"/> enum Dapper type handlers
+/// (<c>DEC-P93B1-01</c>, <c>DEC-P93B1-02</c>, <c>DEC-P93B3-02</c>, <c>DEC-P93C-03</c>, <c>DEC-P93C-06</c>).
 /// </summary>
 /// <remarks>
 /// Registration is explicit rather than driven by a <c>[ModuleInitializer]</c> so startup and tests
@@ -61,11 +61,12 @@ public static class DapperTypeHandlerRegistrar
             SqlMapper.AddTypeHandler(new DateOnlyTypeHandler());
             SqlMapper.AddTypeHandler(new DateTimeOffsetTypeHandler());
 
-            // All 42 persisted LedgerDesk.Domain.Accounting enums via SqlEnumCodec (DEC-P93B1-02, DEC-P93B3-02)
-            // InventoryEnums.cs (3)
+            // All 45 persisted LedgerDesk.Domain.Accounting enums via SqlEnumCodec (DEC-P93B1-02, DEC-P93B3-02, DEC-P93C-03, DEC-P93C-06)
+            // InventoryEnums.cs (4)
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StockMovementType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StockAllocationKind>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StockCostingMethod>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StockMovementSourceType>());
 
             // TaxEnums.cs (8)
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<GstRegistrationType>());
@@ -77,7 +78,7 @@ public static class DapperTypeHandlerRegistrar
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<ItemType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<AatoTier>());
 
-            // VoucherEnums.cs (10 persisted)
+            // VoucherEnums.cs (11 persisted)
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<VoucherType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<DocumentStatus>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<PaymentType>());
@@ -87,12 +88,14 @@ public static class DapperTypeHandlerRegistrar
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<AccountNormalSide>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<JournalPostingAction>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<JournalStatus>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<JournalEntrySourceType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<FinancialYearStatus>());
 
-            // WithholdingEnums.cs (17)
+            // WithholdingEnums.cs (18)
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StatutoryRegime>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingTaxKind>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingEventKind>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingEventStatus>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingSourceEventKind>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingTriggerEventType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingThresholdType>());

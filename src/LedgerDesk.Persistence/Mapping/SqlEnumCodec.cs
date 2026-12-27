@@ -6,7 +6,7 @@ namespace LedgerDesk.Persistence.Mapping;
 
 /// <summary>
 /// Deterministic, zero-reflection, strictly case-sensitive (<see cref="StringComparer.Ordinal"/>)
-/// codec mapping all 42 persisted <see cref="LedgerDesk.Domain.Accounting"/> enums (168 values)
+/// codec mapping all 45 persisted <see cref="LedgerDesk.Domain.Accounting"/> enums (183 values)
 /// to and from their exact SQLite <c>TEXT CHECK (... IN (...))</c> wire literals.
 /// </summary>
 public static class SqlEnumCodec
@@ -101,7 +101,7 @@ public static class SqlEnumCodec
     private static readonly FrozenSet<Type> SupportedTypes = Maps.Keys.ToFrozenSet();
 
     /// <summary>
-    /// Exact set of the 42 approved persisted <c>LedgerDesk.Domain.Accounting</c> enum types.
+    /// Exact set of the 45 approved persisted <c>LedgerDesk.Domain.Accounting</c> enum types.
     /// </summary>
     public static IReadOnlySet<Type> SupportedEnumTypes => SupportedTypes;
 
@@ -175,9 +175,9 @@ public static class SqlEnumCodec
 
     private static FrozenDictionary<Type, IEnumMap> BuildMaps()
     {
-        Dictionary<Type, IEnumMap> registry = new(42);
+        Dictionary<Type, IEnumMap> registry = new(45);
 
-        // --- InventoryEnums.cs (3 enums) ---
+        // --- InventoryEnums.cs (4 enums) ---
         Register(registry,
         [
             (StockMovementType.Opening, "Opening"),
@@ -204,6 +204,14 @@ public static class SqlEnumCodec
         [
             (StockCostingMethod.Fifo, "FIFO"),
             (StockCostingMethod.ExplicitUnitCost, "ExplicitUnitCost")
+        ]);
+
+        Register(registry,
+        [
+            (StockMovementSourceType.ItemOpening, "ItemOpening"),
+            (StockMovementSourceType.Voucher, "Voucher"),
+            (StockMovementSourceType.StockAdjustment, "StockAdjustment"),
+            (StockMovementSourceType.Reversal, "Reversal")
         ]);
 
         // --- TaxEnums.cs (8 enums) ---
@@ -265,7 +273,7 @@ public static class SqlEnumCodec
             (AatoTier.Above5Cr, "Above5Cr")
         ]);
 
-        // --- VoucherEnums.cs (10 persisted enums; SettlementClassification & InvoiceRoundOffMode excluded) ---
+        // --- VoucherEnums.cs (11 persisted enums; SettlementClassification & InvoiceRoundOffMode excluded) ---
         Register(registry,
         [
             (VoucherType.Sale, "Sale"),
@@ -338,11 +346,23 @@ public static class SqlEnumCodec
 
         Register(registry,
         [
+            (JournalEntrySourceType.OpeningBalance, "OpeningBalance"),
+            (JournalEntrySourceType.Voucher, "Voucher"),
+            (JournalEntrySourceType.Payment, "Payment"),
+            (JournalEntrySourceType.BankTransfer, "BankTransfer"),
+            (JournalEntrySourceType.StockAdjustment, "StockAdjustment"),
+            (JournalEntrySourceType.WithholdingEvent, "WithholdingEvent"),
+            (JournalEntrySourceType.ManualJournal, "ManualJournal"),
+            (JournalEntrySourceType.Reversal, "Reversal")
+        ]);
+
+        Register(registry,
+        [
             (FinancialYearStatus.Open, "Open"),
             (FinancialYearStatus.Locked, "Locked")
         ]);
 
-        // --- WithholdingEnums.cs (17 enums) ---
+        // --- WithholdingEnums.cs (18 enums) ---
         Register(registry,
         [
             (StatutoryRegime.ItAct1961, "IT_ACT_1961"),
@@ -360,6 +380,13 @@ public static class SqlEnumCodec
             (WithholdingEventKind.Recognition, "Recognition"),
             (WithholdingEventKind.Adjustment, "Adjustment"),
             (WithholdingEventKind.Reversal, "Reversal")
+        ]);
+
+        Register(registry,
+        [
+            (WithholdingEventStatus.Draft, "Draft"),
+            (WithholdingEventStatus.Posted, "Posted"),
+            (WithholdingEventStatus.Reversed, "Reversed")
         ]);
 
         Register(registry,
