@@ -5,8 +5,8 @@ namespace LedgerDesk.DataAccess.TypeHandlers;
 
 /// <summary>
 /// Thread-safe, idempotent one-time registrar binding all LedgerDesk numeric, date/timestamp,
-/// and 38 persisted <see cref="LedgerDesk.Domain.Accounting"/> enum Dapper type handlers
-/// (<c>DEC-P93B1-01</c>, <c>DEC-P93B1-02</c>).
+/// and 42 persisted <see cref="LedgerDesk.Domain.Accounting"/> enum Dapper type handlers
+/// (<c>DEC-P93B1-01</c>, <c>DEC-P93B1-02</c>, <c>DEC-P93B3-02</c>).
 /// </summary>
 /// <remarks>
 /// Registration is explicit rather than driven by a <c>[ModuleInitializer]</c> so startup and tests
@@ -61,7 +61,7 @@ public static class DapperTypeHandlerRegistrar
             SqlMapper.AddTypeHandler(new DateOnlyTypeHandler());
             SqlMapper.AddTypeHandler(new DateTimeOffsetTypeHandler());
 
-            // All 38 persisted LedgerDesk.Domain.Accounting enums via SqlEnumCodec (DEC-P93B1-02)
+            // All 42 persisted LedgerDesk.Domain.Accounting enums via SqlEnumCodec (DEC-P93B1-02, DEC-P93B3-02)
             // InventoryEnums.cs (3)
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StockMovementType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<StockAllocationKind>());
@@ -107,6 +107,12 @@ public static class DapperTypeHandlerRegistrar
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<PriorFyTurnoverBand>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingPayerEligibility>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WithholdingPayeeEligibility>());
+
+            // MasterDataEnums.cs (4 — DEC-P93B3-02 Option A)
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<CompanySettingValueType>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<DocumentSeriesType>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<DocumentSeriesResetPolicy>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<PartyRole>());
 
             _isRegistered = true;
         }

@@ -6,7 +6,7 @@ namespace LedgerDesk.Persistence.Mapping;
 
 /// <summary>
 /// Deterministic, zero-reflection, strictly case-sensitive (<see cref="StringComparer.Ordinal"/>)
-/// codec mapping all 38 persisted <see cref="LedgerDesk.Domain.Accounting"/> enums (149 values)
+/// codec mapping all 42 persisted <see cref="LedgerDesk.Domain.Accounting"/> enums (168 values)
 /// to and from their exact SQLite <c>TEXT CHECK (... IN (...))</c> wire literals.
 /// </summary>
 public static class SqlEnumCodec
@@ -101,7 +101,7 @@ public static class SqlEnumCodec
     private static readonly FrozenSet<Type> SupportedTypes = Maps.Keys.ToFrozenSet();
 
     /// <summary>
-    /// Exact set of the 38 approved persisted <c>LedgerDesk.Domain.Accounting</c> enum types.
+    /// Exact set of the 42 approved persisted <c>LedgerDesk.Domain.Accounting</c> enum types.
     /// </summary>
     public static IReadOnlySet<Type> SupportedEnumTypes => SupportedTypes;
 
@@ -175,7 +175,7 @@ public static class SqlEnumCodec
 
     private static FrozenDictionary<Type, IEnumMap> BuildMaps()
     {
-        Dictionary<Type, IEnumMap> registry = new(38);
+        Dictionary<Type, IEnumMap> registry = new(42);
 
         // --- InventoryEnums.cs (3 enums) ---
         Register(registry,
@@ -480,6 +480,42 @@ public static class SqlEnumCodec
             (WithholdingPayeeEligibility.ResidentOtherThanIndHuf, "ResidentOtherThanIndHuf"),
             (WithholdingPayeeEligibility.NonResident, "NonResident"),
             (WithholdingPayeeEligibility.Any, "Any")
+        ]);
+
+        // --- MasterDataEnums.cs (4 enums — DEC-P93B3-02 Option A) ---
+        Register(registry,
+        [
+            (CompanySettingValueType.String, "String"),
+            (CompanySettingValueType.Integer, "Integer"),
+            (CompanySettingValueType.Boolean, "Boolean"),
+            (CompanySettingValueType.Json, "Json")
+        ]);
+
+        Register(registry,
+        [
+            (DocumentSeriesType.Sale, "Sale"),
+            (DocumentSeriesType.Purchase, "Purchase"),
+            (DocumentSeriesType.SalesReturn, "SalesReturn"),
+            (DocumentSeriesType.PurchaseReturn, "PurchaseReturn"),
+            (DocumentSeriesType.Expense, "Expense"),
+            (DocumentSeriesType.Receipt, "Receipt"),
+            (DocumentSeriesType.Payment, "Payment"),
+            (DocumentSeriesType.ContraTransfer, "ContraTransfer"),
+            (DocumentSeriesType.StockAdjustment, "StockAdjustment"),
+            (DocumentSeriesType.ManualJournal, "ManualJournal")
+        ]);
+
+        Register(registry,
+        [
+            (DocumentSeriesResetPolicy.PerFinancialYear, "PerFinancialYear"),
+            (DocumentSeriesResetPolicy.Never, "Never")
+        ]);
+
+        Register(registry,
+        [
+            (PartyRole.Customer, "Customer"),
+            (PartyRole.Supplier, "Supplier"),
+            (PartyRole.Both, "Both")
         ]);
 
         return registry.ToFrozenDictionary();

@@ -18,6 +18,9 @@ public sealed partial class MigrationScriptDefinition
     private const string Company0001ResourceName =
         "LedgerDesk.Persistence.Migrations.Scripts.Company.0001_InitialCompanySchema.sql";
 
+    private const string Company0002ResourceName =
+        "LedgerDesk.Persistence.Migrations.Scripts.Company.0002_DocumentSeriesLifecycle.sql";
+
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     public MigrationScriptDefinition(
@@ -126,7 +129,12 @@ public sealed partial class MigrationScriptDefinition
                     DatabaseKind.Company,
                     version: 1,
                     name: "0001_InitialCompanySchema",
-                    resourceName: Company0001ResourceName)
+                    resourceName: Company0001ResourceName),
+                LoadEmbeddedResource(
+                    DatabaseKind.Company,
+                    version: 2,
+                    name: "0002_DocumentSeriesLifecycle",
+                    resourceName: Company0002ResourceName)
             ],
             _ => throw new ArgumentOutOfRangeException(nameof(databaseKind), databaseKind, "Unsupported database kind.")
         };

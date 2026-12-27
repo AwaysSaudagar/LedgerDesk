@@ -13,31 +13,39 @@ namespace LedgerDesk.Integration.Tests.Persistence;
 public sealed class SqliteMigrationRunnerTests
 {
     private const string ValidCompanyId = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+    private const string FrozenCompany0001Sha256 = "9d3d62ac33ed5306a09394a1aaaec1be9baa24cb68d7cf97dbcb880fbf5203a6";
 
     [Fact]
-    public void DEC_P9_02_Embedded0001Schemas_MatchAuthoritativeDocsMinusConnectionPragmas_AndHaveDeterministicSha256()
+    public void DEC_P9_02_EmbeddedMigrations_PreserveFrozen0001Checksums_AndRegisterContiguousCompanyManifest()
     {
         string repoRoot = LocateRepositoryRoot();
 
         string registryDocSql = File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "registry-schema.sql"), Encoding.UTF8);
-        string companyDocSql = File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "company-schema.sql"), Encoding.UTF8);
-
         string expectedRegistrySql = MigrationScriptDefinition.TransformAuthoritativeSchemaDocument(registryDocSql);
-        string expectedCompanySql = MigrationScriptDefinition.TransformAuthoritativeSchemaDocument(companyDocSql);
 
         IReadOnlyList<MigrationScriptDefinition> registryManifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
         IReadOnlyList<MigrationScriptDefinition> companyManifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company);
 
         Assert.Single(registryManifest);
-        Assert.Single(companyManifest);
+        Assert.Equal(2, companyManifest.Count);
 
         Assert.Equal(expectedRegistrySql, registryManifest[0].NormalizedSql);
         Assert.Equal(MigrationScriptDefinition.ComputeSha256Checksum(expectedRegistrySql), registryManifest[0].Sha256Checksum);
         Assert.Equal(64, registryManifest[0].Sha256Checksum.Length);
 
-        Assert.Equal(expectedCompanySql, companyManifest[0].NormalizedSql);
-        Assert.Equal(MigrationScriptDefinition.ComputeSha256Checksum(expectedCompanySql), companyManifest[0].Sha256Checksum);
+        // Historical 0001_InitialCompanySchema.sql MUST remain bit-for-bit immutable (DEC-P9-02, DEC-P93B3-06).
+        Assert.Equal(1, companyManifest[0].Version);
+        Assert.Equal("0001_InitialCompanySchema", companyManifest[0].Name);
+        Assert.Equal(FrozenCompany0001Sha256, companyManifest[0].Sha256Checksum);
         Assert.Equal(64, companyManifest[0].Sha256Checksum.Length);
+
+        // Additive 0002_DocumentSeriesLifecycle registered contiguously via MigrationScriptDefinition (DEC-P93B3-07).
+        Assert.Equal(2, companyManifest[1].Version);
+        Assert.Equal("0002_DocumentSeriesLifecycle", companyManifest[1].Name);
+        Assert.Equal(64, companyManifest[1].Sha256Checksum.Length);
+        Assert.Equal(
+            MigrationScriptDefinition.ComputeSha256Checksum(companyManifest[1].NormalizedSql),
+            companyManifest[1].Sha256Checksum);
     }
 
     [Fact]
@@ -85,9 +93,10 @@ public sealed class SqliteMigrationRunnerTests
         SchemaMigrationResult first = await harness.Runner.MigrateCompanyAsync(ValidCompanyId);
         Assert.Equal(DatabaseKind.Company, first.DatabaseKind);
         Assert.Equal(0, first.InitialVersion);
-        Assert.Equal(1, first.FinalVersion);
-        Assert.Single(first.NewlyAppliedMigrations);
+        Assert.Equal(2, first.FinalVersion);
+        Assert.Equal(2, first.NewlyAppliedMigrations.Count);
         Assert.Equal("0001_InitialCompanySchema", first.NewlyAppliedMigrations[0].Name);
+        Assert.Equal("0002_DocumentSeriesLifecycle", first.NewlyAppliedMigrations[1].Name);
 
         string companyDbPath = harness.Factory.GetCompanyDatabasePath(ValidCompanyId);
 
@@ -108,9 +117,98 @@ public sealed class SqliteMigrationRunnerTests
         Assert.True(harness.WorkspaceLock.OwnsActiveHandle(heldLock));
 
         SchemaMigrationResult second = await harness.Runner.MigrateCompanyAsync(ValidCompanyId, heldLock);
-        Assert.Equal(1, second.InitialVersion);
-        Assert.Equal(1, second.FinalVersion);
+        Assert.Equal(2, second.InitialVersion);
+        Assert.Equal(2, second.FinalVersion);
         Assert.Empty(second.NewlyAppliedMigrations);
+    }
+
+    [Fact]
+    public async Task MigrateCompanyAsync_0001To0002Upgrade_PreservesRows_BackfillsConservativeUsageMarker_AndMatchesCumulativeSchemaDoc()
+    {
+        using MigrationTestHarness harness = new();
+        IReadOnlyList<MigrationScriptDefinition> builtInCompany = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company);
+        Assert.Equal(2, builtInCompany.Count);
+
+        // Step 1: Initialize a genuine v1 company database using only 0001_InitialCompanySchema.
+        SqliteMigrationRunner v1Runner = harness.CreateRunner(companyManifest: [builtInCompany[0]]);
+        SchemaMigrationResult v1Result = await v1Runner.MigrateCompanyAsync(ValidCompanyId);
+        Assert.Equal(1, v1Result.FinalVersion);
+
+        // Seed pre-0002 financial_year and document_series rows (one at next_number = 1, one at next_number = 7).
+        await using (SqliteConnection rw = await harness.Factory.OpenCompanyConnectionAsync(ValidCompanyId))
+        {
+            await ExecuteNonQueryAsync(rw, """
+                INSERT INTO financial_years (label, start_date, end_date, status, is_default, created_at, updated_at)
+                VALUES ('FY 2025-26', '2025-04-01', '2026-03-31', 'Open', 1, '2025-04-01T00:00:00Z', '2025-04-01T00:00:00Z');
+                INSERT INTO document_series (financial_year_id, document_type, prefix, next_number, padding_length, reset_policy, is_default, created_at, updated_at)
+                VALUES (1, 'Sale', 'INV-', 7, 4, 'Never', 1, '2025-04-01T00:00:00Z', '2025-04-01T00:00:00Z');
+                INSERT INTO document_series (financial_year_id, document_type, prefix, next_number, padding_length, reset_policy, is_default, created_at, updated_at)
+                VALUES (1, 'Purchase', 'PUR-', 1, 4, 'PerFinancialYear', 1, '2025-04-01T00:00:00Z', '2025-04-01T00:00:00Z');
+                """);
+        }
+
+        // Step 2: Upgrade live v1 DB to v2 using the full built-in manifest (triggers snapshot + atomic v2 + post-commit check).
+        SchemaMigrationResult upgrade = await harness.Runner.MigrateCompanyAsync(ValidCompanyId);
+        Assert.Equal(1, upgrade.InitialVersion);
+        Assert.Equal(2, upgrade.FinalVersion);
+        Assert.Single(upgrade.NewlyAppliedMigrations);
+        Assert.Equal("0002_DocumentSeriesLifecycle", upgrade.NewlyAppliedMigrations[0].Name);
+
+        // Repeat upgrade must be an idempotent no-op.
+        SchemaMigrationResult repeat = await harness.Runner.MigrateCompanyAsync(ValidCompanyId);
+        Assert.Equal(2, repeat.InitialVersion);
+        Assert.Equal(2, repeat.FinalVersion);
+        Assert.Empty(repeat.NewlyAppliedMigrations);
+
+        // Verify conservative historical usage marker backfill and row preservation.
+        string companyDbPath = harness.Factory.GetCompanyDatabasePath(ValidCompanyId);
+        await using SqliteConnection upgradedRo = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(companyDbPath);
+
+        Assert.Equal(1L, await ExecuteScalarInt64Async(upgradedRo, "SELECT is_active FROM document_series WHERE prefix = 'INV-';"));
+        Assert.Equal(6L, await ExecuteScalarInt64Async(upgradedRo, "SELECT allocated_count FROM document_series WHERE prefix = 'INV-';"));
+        Assert.Equal(7L, await ExecuteScalarInt64Async(upgradedRo, "SELECT next_number FROM document_series WHERE prefix = 'INV-';"));
+
+        Assert.Equal(1L, await ExecuteScalarInt64Async(upgradedRo, "SELECT is_active FROM document_series WHERE prefix = 'PUR-';"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(upgradedRo, "SELECT allocated_count FROM document_series WHERE prefix = 'PUR-';"));
+        Assert.Equal(1L, await ExecuteScalarInt64Async(upgradedRo, "SELECT next_number FROM document_series WHERE prefix = 'PUR-';"));
+
+        // Verify structural equivalence between 0001->0002 upgraded DB and cumulative docs/database/company-schema.sql.
+        string repoRoot = LocateRepositoryRoot();
+        string cumulativeDocSql = MigrationScriptDefinition.TransformAuthoritativeSchemaDocument(
+            File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "company-schema.sql"), Encoding.UTF8));
+
+        await using SqliteConnection referenceConn = new("Data Source=:memory:");
+        await referenceConn.OpenAsync();
+        await ExecuteNonQueryAsync(referenceConn, "PRAGMA foreign_keys = ON;");
+        await ExecuteNonQueryAsync(referenceConn, cumulativeDocSql);
+
+        Assert.Equal(await CountSchemaObjectsAsync(referenceConn, "table"), await CountSchemaObjectsAsync(upgradedRo, "table"));
+        Assert.Equal(await CountSchemaObjectsAsync(referenceConn, "trigger"), await CountSchemaObjectsAsync(upgradedRo, "trigger"));
+        Assert.Equal(await CountExplicitIndexesAsync(referenceConn), await CountExplicitIndexesAsync(upgradedRo));
+
+        HashSet<string> expectedDocSeriesCols = await ReadTableColumnsAsync(referenceConn, "document_series");
+        HashSet<string> upgradedDocSeriesCols = await ReadTableColumnsAsync(upgradedRo, "document_series");
+        Assert.True(expectedDocSeriesCols.SetEquals(upgradedDocSeriesCols));
+        Assert.Contains("is_active|INTEGER|1|1", upgradedDocSeriesCols);
+        Assert.Contains("allocated_count|INTEGER|1|0", upgradedDocSeriesCols);
+    }
+
+    private static async Task<HashSet<string>> ReadTableColumnsAsync(SqliteConnection conn, string tableName)
+    {
+        HashSet<string> columns = new(StringComparer.Ordinal);
+        await using SqliteCommand cmd = conn.CreateCommand();
+        cmd.CommandText = $"PRAGMA table_info({tableName});";
+        await using SqliteDataReader reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            string name = reader.GetString(1);
+            string type = reader.GetString(2);
+            int notNull = reader.GetInt32(3);
+            string defaultVal = reader.IsDBNull(4) ? "NULL" : reader.GetString(4);
+            columns.Add($"{name}|{type}|{notNull}|{defaultVal}");
+        }
+
+        return columns;
     }
 
     [Fact]

@@ -1,10 +1,15 @@
 -- ============================================================================
--- LedgerDesk — Phase 9 (P9.2) Company Database Schema (company.db)
--- Document ID : DB-CMP-7.5.4
+-- LedgerDesk — Phase 9 (P9.3b-3) Company Database Schema (company.db, Cumulative v2)
+-- Document ID : DB-CMP-7.5.5
 -- Total Tables: 30 (27 core incl. structured withholding_tax_rules +
 --               withholding_events + 3 approved v1 extensions: bank_transfers,
 --               stock_adjustments, stock_adjustment_lines)
 -- PO-1 Clean  : ZERO payment_events, ZERO cheque_status, ZERO cheque modes/actions
+--
+-- Phase 9 (P9.3b-3) Additive Migration 0002 Applied (DEC-P93B3-06 Option A):
+--   - document_series: Added is_active (0|1, DEFAULT 1) and allocated_count (>= 0, DEFAULT 0)
+--     to support controlled logical retirement, fail-closed unused-only deletion, and
+--     post-migration allocation tracking while keeping 0001_InitialCompanySchema.sql immutable.
 --
 -- Phase 9 (P9.2) Corrections Applied (DEC-P9-05 Option A):
 --   - payments: Made account_id nullable, added PaymentMode 'SettlementAdjustment',
@@ -189,6 +194,8 @@ CREATE TABLE document_series (
     reset_policy        TEXT    NOT NULL DEFAULT 'PerFinancialYear'
                         CHECK (reset_policy IN ('PerFinancialYear', 'Never')),
     is_default          INTEGER NOT NULL DEFAULT 1 CHECK (is_default IN (0, 1)),
+    is_active           INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    allocated_count     INTEGER NOT NULL DEFAULT 0 CHECK (allocated_count >= 0),
     created_at          TEXT    NOT NULL,
     updated_at          TEXT    NOT NULL,
     UNIQUE (financial_year_id, document_type, prefix)

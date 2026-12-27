@@ -53,6 +53,12 @@ public sealed class AccountingDomainEnumsTests
         Assert.Equal(8, Enum.GetValues<StockMovementType>().Length);
         Assert.Equal(6, Enum.GetValues<StockAllocationKind>().Length);
         Assert.Equal(2, Enum.GetValues<StockCostingMethod>().Length);
+
+        // MasterDataEnums.cs (DEC-P93B3-02 Option A)
+        Assert.Equal(4, Enum.GetValues<CompanySettingValueType>().Length);
+        Assert.Equal(10, Enum.GetValues<DocumentSeriesType>().Length);
+        Assert.Equal(2, Enum.GetValues<DocumentSeriesResetPolicy>().Length);
+        Assert.Equal(3, Enum.GetValues<PartyRole>().Length);
     }
 }
 

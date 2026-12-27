@@ -272,9 +272,9 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
     }
 
     [Fact]
-    public void SqlEnumCodec_RoundTripsAll38ApprovedEnums_149Members_AndEnforcesStrictValidation()
+    public void SqlEnumCodec_RoundTripsAll42ApprovedEnums_168Members_AndEnforcesStrictValidation()
     {
-        Assert.Equal(38, SqlEnumCodec.SupportedEnumTypes.Count);
+        Assert.Equal(42, SqlEnumCodec.SupportedEnumTypes.Count);
 
         int totalVerifiedMembers = 0;
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StockMovementType>();
@@ -315,8 +315,12 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<PriorFyTurnoverBand>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingPayerEligibility>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WithholdingPayeeEligibility>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<CompanySettingValueType>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<DocumentSeriesType>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<DocumentSeriesResetPolicy>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<PartyRole>();
 
-        Assert.Equal(149, totalVerifiedMembers);
+        Assert.Equal(168, totalVerifiedMembers);
 
         // Explicit verification of all 8 enums whose SQLite literals differ from C# identifiers
         Assert.Equal("FIFO", SqlEnumCodec.ToSql(StockCostingMethod.Fifo));
@@ -431,20 +435,20 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
 
         Dictionary<string, HashSet<string>> schemaColumns = ExtractColumnLevelTextCheckInConstraints(companySql);
 
-        // Explicitly account for the 6 deferred schema-only columns that do not yet have Domain enums (P9.3c)
+        // Explicitly account for the 2 remaining deferred schema-only columns (P9.3c-2)
         HashSet<string> deferredSchemaColumns = new(StringComparer.Ordinal)
         {
-            "company_settings.value_type",
-            "document_series.document_type",
-            "document_series.reset_policy",
-            "parties.party_role",
             "stock_movements.source_type",
             "journal_entries.source_type"
         };
 
-        // Explicit mapping of all 51 persisted company-schema.sql columns -> (EnumType, AllowedSqlValues, ApprovedExcludedValues)
+        // Explicit mapping of all 56 persisted company-schema.sql columns -> (EnumType, AllowedSqlValues, ApprovedExcludedValues)
         (string ColumnKey, Type EnumType, IReadOnlyCollection<string> CodecValues, string[] ApprovedColumnExclusions)[] columnMappings =
         [
+            ("company_settings.value_type", typeof(CompanySettingValueType), SqlEnumCodec.GetAllowedSqlValues<CompanySettingValueType>(), []),
+            ("document_series.document_type", typeof(DocumentSeriesType), SqlEnumCodec.GetAllowedSqlValues<DocumentSeriesType>(), []),
+            ("document_series.reset_policy", typeof(DocumentSeriesResetPolicy), SqlEnumCodec.GetAllowedSqlValues<DocumentSeriesResetPolicy>(), []),
+            ("parties.party_role", typeof(PartyRole), SqlEnumCodec.GetAllowedSqlValues<PartyRole>(), []),
             ("company_profile.entity_type", typeof(PartyEntityType), SqlEnumCodec.GetAllowedSqlValues<PartyEntityType>(), []),
             ("company_profile.prior_fy_turnover_band", typeof(PriorFyTurnoverBand), SqlEnumCodec.GetAllowedSqlValues<PriorFyTurnoverBand>(), []),
             ("company_profile.gst_registration_type", typeof(GstRegistrationType), SqlEnumCodec.GetAllowedSqlValues<GstRegistrationType>(), ["UIN"]),
@@ -499,7 +503,7 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
             ("stock_adjustment_lines.costing_method", typeof(StockCostingMethod), SqlEnumCodec.GetAllowedSqlValues<StockCostingMethod>(), [])
         ];
 
-        Assert.Equal(52, columnMappings.Length);
+        Assert.Equal(56, columnMappings.Length);
         Assert.Equal(58, schemaColumns.Count);
 
         // Verify every column in company-schema.sql is accounted for (mapped or explicitly deferred)
