@@ -1,13 +1,16 @@
 using System.Collections.Frozen;
 using System.Collections.ObjectModel;
+using LedgerDesk.Application.Abstractions;
 using LedgerDesk.Domain.Accounting;
 
 namespace LedgerDesk.Persistence.Mapping;
 
 /// <summary>
 /// Deterministic, zero-reflection, strictly case-sensitive (<see cref="StringComparer.Ordinal"/>)
-/// codec mapping all 45 persisted <see cref="LedgerDesk.Domain.Accounting"/> enums (183 values)
-/// to and from their exact SQLite <c>TEXT CHECK (... IN (...))</c> wire literals.
+/// codec mapping all 47 persisted LedgerDesk enums (196 values across <c>company-schema.sql</c>
+/// and <c>registry-schema.sql</c>) to and from their exact SQLite <c>TEXT CHECK (... IN (...))</c>
+/// wire literals (<c>DEC-P93B1-01</c>, <c>DEC-P93B3-02</c>, <c>DEC-P93C-03</c>, <c>DEC-P93C-06</c>,
+/// <c>DEC-P94-01</c>).
 /// </summary>
 public static class SqlEnumCodec
 {
@@ -101,7 +104,7 @@ public static class SqlEnumCodec
     private static readonly FrozenSet<Type> SupportedTypes = Maps.Keys.ToFrozenSet();
 
     /// <summary>
-    /// Exact set of the 45 approved persisted <c>LedgerDesk.Domain.Accounting</c> enum types.
+    /// Exact set of the 47 approved persisted LedgerDesk enum types (45 company + 2 registry).
     /// </summary>
     public static IReadOnlySet<Type> SupportedEnumTypes => SupportedTypes;
 
@@ -175,7 +178,7 @@ public static class SqlEnumCodec
 
     private static FrozenDictionary<Type, IEnumMap> BuildMaps()
     {
-        Dictionary<Type, IEnumMap> registry = new(45);
+        Dictionary<Type, IEnumMap> registry = new(47);
 
         // --- InventoryEnums.cs (4 enums) ---
         Register(registry,
@@ -543,6 +546,28 @@ public static class SqlEnumCodec
             (PartyRole.Customer, "Customer"),
             (PartyRole.Supplier, "Supplier"),
             (PartyRole.Both, "Both")
+        ]);
+
+        // --- WorkspaceBackupContracts.cs (2 registry enums — DEC-P94-01 Option A) ---
+        Register(registry,
+        [
+            (WorkspaceOperationType.Backup, "Backup"),
+            (WorkspaceOperationType.Restore, "Restore")
+        ]);
+
+        Register(registry,
+        [
+            (WorkspaceOperationState.Staged, "Staged"),
+            (WorkspaceOperationState.ArchiveStaged, "ArchiveStaged"),
+            (WorkspaceOperationState.Quiesced, "Quiesced"),
+            (WorkspaceOperationState.LiveBackedUp, "LiveBackedUp"),
+            (WorkspaceOperationState.TargetReplaced, "TargetReplaced"),
+            (WorkspaceOperationState.RegistryCommitted, "RegistryCommitted"),
+            (WorkspaceOperationState.Completed, "Completed"),
+            (WorkspaceOperationState.RollbackInProgress, "RollbackInProgress"),
+            (WorkspaceOperationState.RolledBack, "RolledBack"),
+            (WorkspaceOperationState.Failed, "Failed"),
+            (WorkspaceOperationState.ManualRecoveryRequired, "ManualRecoveryRequired")
         ]);
 
         return registry.ToFrozenDictionary();

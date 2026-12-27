@@ -20,6 +20,29 @@ public readonly record struct ValidatedExternalArchivePath(
     bool IsSameVolumeAsWorkspace);
 
 /// <summary>
+/// Availability classification returned by <see cref="WorkspacePathGuard.ProbeExternalArchiveAvailability"/>
+/// to distinguish offline/different external volumes from confirmed missing archives
+/// (<c>DEC-P9-06</c>, <c>DEC-P94-08</c>, Revision 3 Safeguard A).
+/// </summary>
+public enum ExternalArchiveAvailabilityStatus
+{
+    AvailableFileExists = 0,
+    AvailableFileMissing = 1,
+    VolumeUnavailable = 2,
+    TemporarilyInaccessible = 3,
+    UnsafePath = 4
+}
+
+/// <summary>
+/// Result of probing an external backup archive path and verifying optional volume identity.
+/// </summary>
+public readonly record struct ExternalArchiveAvailabilityProbeResult(
+    ExternalArchiveAvailabilityStatus Status,
+    string? CanonicalPath,
+    WorkspaceVolumeIdentity? ObservedVolume,
+    string? DiagnosticCode);
+
+/// <summary>
 /// Mandatory filesystem validation boundary for every LedgerDesk workspace path, database path,
 /// archive path, and filesystem probe (<c>DB-01</c>, <c>BKP-SPEC-7.5.3</c>).
 /// </summary>
@@ -34,6 +57,7 @@ public sealed partial class WorkspacePathGuard
     public const string RegistryFileName = "registry.db";
     public const string CompanyDatabaseFileName = "company.db";
     public const string CompaniesFolderName = "Companies";
+    public const string BackupsFolderName = "Backups";
     public const string StagingFolderName = ".staging";
     public const string PreRestoreFolderName = ".pre-restore";
     public const string QuarantineFolderName = ".quarantine";
@@ -174,6 +198,28 @@ public sealed partial class WorkspacePathGuard
     }
 
     /// <summary>
+    /// Returns the validated canonical path to <c>&lt;root&gt;\Backups</c>.
+    /// </summary>
+    public string GetBackupsDirectoryPath()
+    {
+        string path = Path.Combine(WorkspaceRootDirectory, BackupsFolderName);
+        return ValidateWorkspaceDirectoryPath(path);
+    }
+
+    /// <summary>
+    /// Returns the validated canonical default backup archive path
+    /// <c>&lt;root&gt;\Backups\&lt;companyId&gt;_&lt;yyyyMMddTHHmmssZ&gt;.abak</c> (<c>BKP-SPEC-7.5.3 §2.2</c>).
+    /// </summary>
+    public string GetDefaultBackupArchivePath(string companyId, DateTimeOffset createdAtUtc)
+    {
+        string validatedId = ValidateCompanyId(companyId);
+        string stamp = createdAtUtc.ToUniversalTime().ToString("yyyyMMddTHHmmssZ", System.Globalization.CultureInfo.InvariantCulture);
+        string fileName = $"{validatedId}_{stamp}.abak";
+        string path = Path.Combine(GetBackupsDirectoryPath(), fileName);
+        return ValidateWorkspaceFilePath(path);
+    }
+
+    /// <summary>
     /// Returns the validated canonical path to <c>&lt;root&gt;\.quarantine\&lt;operationId&gt;</c>.
     /// </summary>
     public string GetQuarantineOperationDirectory(string operationId)
@@ -184,12 +230,48 @@ public sealed partial class WorkspacePathGuard
     }
 
     /// <summary>
+    /// Returns the validated canonical quarantine file path
+    /// <c>&lt;root&gt;\.quarantine\&lt;operationId&gt;.corrupt.abak</c> (<c>BKP-SPEC-7.5.3 §3.2 Case A.4</c>).
+    /// </summary>
+    public string GetQuarantineCorruptArchivePath(string operationId)
+    {
+        string validatedOp = ValidateOperationId(operationId);
+        string path = Path.Combine(WorkspaceRootDirectory, QuarantineFolderName, $"{validatedOp}.corrupt.abak");
+        return ValidateWorkspaceFilePath(path);
+    }
+
+    /// <summary>
+    /// Returns the validated canonical quarantine file path
+    /// <c>&lt;root&gt;\.quarantine\&lt;operationId&gt;.part.abak</c> used when an operation-owned
+    /// <c>.part</c> file must be preserved safely during a collision (Revision 3 Scenario 6b).
+    /// </summary>
+    public string GetQuarantinePartArchivePath(string operationId)
+    {
+        string validatedOp = ValidateOperationId(operationId);
+        string path = Path.Combine(WorkspaceRootDirectory, QuarantineFolderName, $"{validatedOp}.part.abak");
+        return ValidateWorkspaceFilePath(path);
+    }
+
+    /// <summary>
+    /// Derives and validates the deterministic operation-owned cross-volume temporary archive path
+    /// <c>&lt;destDir&gt;\&lt;destFileName&gt;.&lt;operationId&gt;.part</c> (Revision 3 Correction B).
+    /// </summary>
+    public ValidatedExternalArchivePath GetCrossVolumePartFilePath(string destinationArchivePath, string operationId)
+    {
+        string validatedOp = ValidateOperationId(operationId);
+        ValidatedExternalArchivePath validatedDest = ValidateExternalArchivePath(destinationArchivePath);
+        string partPath = $"{validatedDest.CanonicalPath}.{validatedOp}.part";
+        return ValidateExternalArchivePath(partPath);
+    }
+
+    /// <summary>
     /// Validates that <paramref name="databasePath"/> is one of LedgerDesk's strictly permitted
     /// canonical workspace database paths:
     /// <list type="bullet">
     /// <item><c>&lt;root&gt;\registry.db</c></item>
     /// <item><c>&lt;root&gt;\Companies\&lt;uuid-v4&gt;\company.db</c></item>
     /// <item><c>&lt;root&gt;\.staging\&lt;uuid-v4&gt;\&lt;safe-name&gt;.db</c></item>
+    /// <item><c>&lt;root&gt;\.pre-restore\&lt;uuid-v4&gt;\company.db</c></item>
     /// </list>
     /// Rejects traversal, UNC/device paths, reparse points, outside-workspace paths, non-UUID folders,
     /// and arbitrary filenames.
@@ -220,6 +302,14 @@ public sealed partial class WorkspacePathGuard
         {
             string validatedOp = ValidateOperationId(segments[1]);
             return Path.Combine(WorkspaceRootDirectory, StagingFolderName, validatedOp, segments[2]);
+        }
+
+        if (segments.Length == 3
+            && string.Equals(segments[0], PreRestoreFolderName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(segments[2], CompanyDatabaseFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            string validatedOp = ValidateOperationId(segments[1]);
+            return Path.Combine(WorkspaceRootDirectory, PreRestoreFolderName, validatedOp, CompanyDatabaseFileName);
         }
 
         throw new UnsafeWorkspacePathException(
@@ -332,6 +422,186 @@ public sealed partial class WorkspacePathGuard
         bool sameVolume = AreSameVolume(WorkspaceVolume, volume);
 
         return new ValidatedExternalArchivePath(canonical, volume, sameVolume);
+    }
+
+    /// <summary>
+    /// Checks whether a validated external archive path already exists as any filesystem entry
+    /// (file or directory) without following reparse points (<c>DEC-P94-03</c>).
+    /// </summary>
+    public bool SafeExternalEntryExists(string archivePath)
+    {
+        ValidatedExternalArchivePath validated = ValidateExternalArchivePath(archivePath);
+        if (!TryProbeEntryAttributes(validated.CanonicalPath, out FileAttributes attributes))
+        {
+            return false;
+        }
+
+        if ((attributes & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new UnsafeWorkspacePathException(
+                "PATH_REPARSE_POINT",
+                $"Reparse point (NTFS junction, symlink, or volume mount point) detected at '{validated.CanonicalPath}'.",
+                validated.CanonicalPath);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Probes an external archive path during startup crash recovery, explicitly distinguishing:
+    /// (1) offline / missing drive root or wrong removable volume mounted on the same drive letter
+    /// (<see cref="ExternalArchiveAvailabilityStatus.VolumeUnavailable"/>),
+    /// (2) transient access/I/O error (<see cref="ExternalArchiveAvailabilityStatus.TemporarilyInaccessible"/>),
+    /// (3) confirmed missing on the verified volume (<see cref="ExternalArchiveAvailabilityStatus.AvailableFileMissing"/>),
+    /// (4) confirmed normal file present (<see cref="ExternalArchiveAvailabilityStatus.AvailableFileExists"/>), and
+    /// (5) unsafe path / reparse point (<see cref="ExternalArchiveAvailabilityStatus.UnsafePath"/>).
+    /// </summary>
+    public static ExternalArchiveAvailabilityProbeResult ProbeExternalArchiveAvailability(
+        string archivePath,
+        WorkspaceVolumeIdentity? expectedVolume = null)
+    {
+        string canonical;
+        try
+        {
+            canonical = ValidateLocalRootedPathSyntax(archivePath, "PATH_INVALID_ARCHIVE");
+            if (string.IsNullOrWhiteSpace(Path.GetFileName(canonical)))
+            {
+                return new ExternalArchiveAvailabilityProbeResult(
+                    ExternalArchiveAvailabilityStatus.UnsafePath,
+                    canonical,
+                    ObservedVolume: null,
+                    DiagnosticCode: "PATH_INVALID_ARCHIVE");
+            }
+        }
+        catch (UnsafeWorkspacePathException ex)
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.UnsafePath,
+                CanonicalPath: null,
+                ObservedVolume: null,
+                DiagnosticCode: ex.FailureCode);
+        }
+
+        string? root = Path.GetPathRoot(canonical);
+        if (string.IsNullOrEmpty(root))
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.UnsafePath,
+                canonical,
+                ObservedVolume: null,
+                DiagnosticCode: "PATH_INVALID_ROOT");
+        }
+
+        // 1. Check drive root readiness before walking ancestors so disconnected drives are never
+        //    misclassified as confirmed missing files (Correction A / DEC-P94-08).
+        try
+        {
+            DriveInfo drive = new(root);
+            if (!drive.IsReady)
+            {
+                return new ExternalArchiveAvailabilityProbeResult(
+                    ExternalArchiveAvailabilityStatus.VolumeUnavailable,
+                    canonical,
+                    ObservedVolume: null,
+                    DiagnosticCode: "DESTINATION_VOLUME_NOT_READY");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DriveNotFoundException or ArgumentException)
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.VolumeUnavailable,
+                canonical,
+                ObservedVolume: null,
+                DiagnosticCode: "DESTINATION_VOLUME_UNAVAILABLE");
+        }
+
+        // 2. Verify zero reparse points on existing ancestors and resolve exact volume identity.
+        WorkspaceVolumeIdentity observedVolume;
+        try
+        {
+            EnsureNoReparsePointsOnExistingAncestors(canonical);
+            observedVolume = ResolveVolumeIdentityFromDeepestExistingAncestor(canonical);
+        }
+        catch (UnsafeWorkspacePathException ex) when (ex.FailureCode is "PATH_REPARSE_POINT" or "PATH_ANCESTOR_NOT_DIRECTORY")
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.UnsafePath,
+                canonical,
+                ObservedVolume: null,
+                DiagnosticCode: ex.FailureCode);
+        }
+        catch (UnsafeWorkspacePathException ex) when (ex.FailureCode is "PATH_MISSING_ANCESTOR" or "PATH_VOLUME_PROBE_FAILED")
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.VolumeUnavailable,
+                canonical,
+                ObservedVolume: null,
+                DiagnosticCode: ex.FailureCode);
+        }
+        catch (UnsafeWorkspacePathException ex) when (ex.FailureCode == "PATH_ATTRIBUTE_PROBE_FAILED")
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.TemporarilyInaccessible,
+                canonical,
+                ObservedVolume: null,
+                DiagnosticCode: ex.FailureCode);
+        }
+
+        // 3. If the operation recorded its original volume identity, require exact GUID + serial match
+        //    so a different removable drive mounted on the same drive letter is never misclassified.
+        if (expectedVolume.HasValue && !AreSameVolume(expectedVolume.Value, observedVolume))
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.VolumeUnavailable,
+                canonical,
+                observedVolume,
+                DiagnosticCode: "DESTINATION_VOLUME_IDENTITY_MISMATCH");
+        }
+
+        // 4. Probe the target entry on the verified available volume without following links.
+        try
+        {
+            if (!TryProbeEntryAttributes(canonical, out FileAttributes attributes))
+            {
+                return new ExternalArchiveAvailabilityProbeResult(
+                    ExternalArchiveAvailabilityStatus.AvailableFileMissing,
+                    canonical,
+                    observedVolume,
+                    DiagnosticCode: "DESTINATION_FILE_MISSING");
+            }
+
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                return new ExternalArchiveAvailabilityProbeResult(
+                    ExternalArchiveAvailabilityStatus.UnsafePath,
+                    canonical,
+                    observedVolume,
+                    DiagnosticCode: "PATH_REPARSE_POINT");
+            }
+
+            if ((attributes & FileAttributes.Directory) != 0)
+            {
+                return new ExternalArchiveAvailabilityProbeResult(
+                    ExternalArchiveAvailabilityStatus.UnsafePath,
+                    canonical,
+                    observedVolume,
+                    DiagnosticCode: "PATH_IS_DIRECTORY");
+            }
+
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.AvailableFileExists,
+                canonical,
+                observedVolume,
+                DiagnosticCode: "DESTINATION_FILE_EXISTS");
+        }
+        catch (UnsafeWorkspacePathException ex) when (ex.FailureCode == "PATH_ATTRIBUTE_PROBE_FAILED")
+        {
+            return new ExternalArchiveAvailabilityProbeResult(
+                ExternalArchiveAvailabilityStatus.TemporarilyInaccessible,
+                canonical,
+                observedVolume,
+                DiagnosticCode: ex.FailureCode);
+        }
     }
 
     private string ValidateWorkspaceDirectoryPath(string directoryPath)

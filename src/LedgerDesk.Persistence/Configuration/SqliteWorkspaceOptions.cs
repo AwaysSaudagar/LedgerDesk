@@ -20,6 +20,7 @@ public sealed class SqliteWorkspaceOptions
 
         RegistryDatabasePath = PathGuard.GetRegistryDatabasePath();
         CompaniesDirectory = Path.Combine(WorkspaceRootDirectory, WorkspacePathGuard.CompaniesFolderName);
+        BackupsDirectory = Path.Combine(WorkspaceRootDirectory, WorkspacePathGuard.BackupsFolderName);
         StagingDirectory = Path.Combine(WorkspaceRootDirectory, WorkspacePathGuard.StagingFolderName);
         PreRestoreDirectory = Path.Combine(WorkspaceRootDirectory, WorkspacePathGuard.PreRestoreFolderName);
         QuarantineDirectory = Path.Combine(WorkspaceRootDirectory, WorkspacePathGuard.QuarantineFolderName);
@@ -34,6 +35,8 @@ public sealed class SqliteWorkspaceOptions
     public string RegistryDatabasePath { get; }
 
     public string CompaniesDirectory { get; }
+
+    public string BackupsDirectory { get; }
 
     public string StagingDirectory { get; }
 

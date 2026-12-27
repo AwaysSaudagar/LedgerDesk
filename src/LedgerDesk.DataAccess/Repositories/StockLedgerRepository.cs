@@ -738,4 +738,3 @@ public sealed class StockLedgerRepository : IStockLedgerRepository
             : DateOnly.ParseExact(rawDate, "yyyy-MM-dd", CultureInfo.InvariantCulture);
     }
 }
-

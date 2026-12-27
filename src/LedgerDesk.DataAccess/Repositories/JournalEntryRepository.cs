@@ -808,4 +808,3 @@ public sealed class JournalEntryRepository : IJournalEntryRepository
         public long CreditScaled { get; init; }
     }
 }
-

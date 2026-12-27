@@ -231,4 +231,3 @@ public interface IStockLedgerRepository : IRepository
         long itemId,
         CancellationToken cancellationToken = default);
 }
-

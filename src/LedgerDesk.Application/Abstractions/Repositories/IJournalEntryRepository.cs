@@ -190,4 +190,3 @@ public interface IJournalEntryRepository : IRepository
         JournalStatus? status = null,
         CancellationToken cancellationToken = default);
 }
-

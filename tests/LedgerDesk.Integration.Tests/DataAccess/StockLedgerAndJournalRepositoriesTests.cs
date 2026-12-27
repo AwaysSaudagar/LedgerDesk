@@ -2099,4 +2099,3 @@ public sealed class StockLedgerAndJournalRepositoriesTests
         }
     }
 }
-
