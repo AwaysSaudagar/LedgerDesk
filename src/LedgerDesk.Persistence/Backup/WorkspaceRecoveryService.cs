@@ -199,30 +199,22 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
         CancellationToken cancellationToken)
     {
         string stagingDir = _options.PathGuard.GetStagingOperationDirectory(op.OperationUuid);
-        WorkspaceOperationDetails details = WorkspaceOperationsJournal.DeserializeDetails(op.DetailsJson);
+        OperationDetailsParseResult parseResult = WorkspaceOperationsJournal.TryParseDetails(op.DetailsJson);
 
-        if (string.IsNullOrWhiteSpace(op.DestinationArchivePath))
+        if (!TryValidateBackupDetails(op, parseResult, out WorkspaceVolumeIdentity? expectedVolume, out string? validationErrorCode))
         {
-            BackupArchivePackage.TryDeleteDirectoryBestEffort(stagingDir);
-            await TransitionBackupFailedAsync(registryConn, op.OperationUuid, details, "BACKUP_MISSING_DESTINATION_PATH", null, cancellationToken)
-                .ConfigureAwait(false);
-            return new WorkspaceRecoveryItemResult(
-                op.OperationUuid,
-                op.TargetCompanyId,
-                op.OperationType,
-                op.State,
-                WorkspaceOperationState.Failed,
-                WorkspaceRecoveryOutcome.Failed,
-                "BACKUP_MISSING_DESTINATION_PATH");
+            string code = validationErrorCode!;
+            LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, code);
+            throw new WorkspaceRecoveryException(
+                code,
+                $"Backup operation '{op.OperationUuid}' in state '{op.State}' has missing, malformed, or inconsistent recovery metadata; failing closed without modifying journal or files.");
         }
 
-        WorkspaceVolumeIdentity? expectedVolume =
-            details.DestinationVolumeGuid is not null && details.DestinationVolumeSerial.HasValue
-                ? new WorkspaceVolumeIdentity(details.DestinationVolumeSerial.Value, details.DestinationVolumeGuid)
-                : null;
+        WorkspaceOperationDetails details = parseResult.Parsed!.Details;
+        bool isCrossVolume = !details.IsSameVolume!.Value;
 
-        // Correction A / DEC-P94-08: Distinguish disconnected/wrong volume from confirmed missing archive.
-        ExternalArchiveAvailabilityProbeResult destProbe = _availabilityProbe(op.DestinationArchivePath, expectedVolume);
+        // Stage 2 (Correction A / DEC-P94-08): Distinguish disconnected/wrong volume from confirmed missing archive.
+        ExternalArchiveAvailabilityProbeResult destProbe = _availabilityProbe(op.DestinationArchivePath!, expectedVolume);
 
         if (destProbe.Status is ExternalArchiveAvailabilityStatus.VolumeUnavailable
             or ExternalArchiveAvailabilityStatus.TemporarilyInaccessible)
@@ -243,27 +235,56 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
 
         if (destProbe.Status == ExternalArchiveAvailabilityStatus.UnsafePath)
         {
-            BackupArchivePackage.TryDeleteDirectoryBestEffort(stagingDir);
-            string code = destProbe.DiagnosticCode ?? "BACKUP_UNSAFE_DESTINATION";
-            await TransitionBackupFailedAsync(registryConn, op.OperationUuid, details, code, null, cancellationToken)
-                .ConfigureAwait(false);
-
-            return new WorkspaceRecoveryItemResult(
-                op.OperationUuid,
-                op.TargetCompanyId,
-                op.OperationType,
-                op.State,
-                WorkspaceOperationState.Failed,
-                WorkspaceRecoveryOutcome.Failed,
-                code);
+            const string unsafeCode = "RECOVERY_BACKUP_UNSAFE_DESTINATION";
+            LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, unsafeCode);
+            throw new WorkspaceRecoveryException(
+                unsafeCode,
+                $"Backup destination for operation '{op.OperationUuid}' failed path/reparse-point safety verification; failing closed without modifying journal or files.");
         }
 
         // Exact original destination volume is confirmed mounted and available.
-        string canonicalDest = destProbe.CanonicalPath ?? op.DestinationArchivePath;
+        string canonicalDest = destProbe.CanonicalPath ?? op.DestinationArchivePath!;
         bool finalExists = destProbe.Status == ExternalArchiveAvailabilityStatus.AvailableFileExists;
 
-        // Safeguard A: Check operation-owned .part ONLY if ownership is verified by operation_uuid + recorded path + volume.
-        string? verifiedOwnedPartPath = ResolveVerifiedOwnedPartPathIfPresent(op, details, canonicalDest, expectedVolume);
+        // Stage 3 & 4 (Safeguard A + Revision 4): Canonical .part validation & live reparse-point verification.
+        string? verifiedOwnedPartPath = null;
+        if (isCrossVolume)
+        {
+            OwnedPartResolutionResult partResolution = ResolveOwnedPartForCrossVolumeBackup(
+                op,
+                details,
+                canonicalDest,
+                expectedVolume);
+
+            if (partResolution.Status == OwnedPartResolutionStatus.Deferred)
+            {
+                string deferCode = partResolution.DiagnosticCode ?? "DESTINATION_VOLUME_UNAVAILABLE";
+                LogBackupRecoveryDeferred(_logger, op.OperationUuid, op.TargetCompanyId, deferCode);
+                return new WorkspaceRecoveryItemResult(
+                    op.OperationUuid,
+                    op.TargetCompanyId,
+                    op.OperationType,
+                    op.State,
+                    op.State,
+                    WorkspaceRecoveryOutcome.DeferredDestinationUnavailable,
+                    deferCode);
+            }
+
+            if (partResolution.Status == OwnedPartResolutionStatus.FailedClosed)
+            {
+                string failCode = partResolution.DiagnosticCode ?? "RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH";
+                LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, failCode);
+                throw new WorkspaceRecoveryException(
+                    failCode,
+                    $"Cross-volume temporary .part path for operation '{op.OperationUuid}' failed canonical ownership or reparse-point validation; failing closed without modifying journal or files.");
+            }
+
+            if (partResolution.Status == OwnedPartResolutionStatus.Present)
+            {
+                verifiedOwnedPartPath = partResolution.CanonicalPartPath;
+            }
+        }
+
         bool partExists = verifiedOwnedPartPath is not null;
 
         // Case 1 (Scenario 5, 6a, 6b, 7 / BKP-FI-13 & BKP-FI-14): Final archive exists at destination_archive_path.
@@ -495,7 +516,47 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
         string stagingDir = _options.PathGuard.GetStagingOperationDirectory(op.OperationUuid);
         string preRestoreDir = _options.PathGuard.GetPreRestoreOperationDirectory(op.OperationUuid);
         string liveCompanyDbPath = _options.PathGuard.GetCompanyDatabasePath(op.TargetCompanyId);
-        WorkspaceOperationDetails details = WorkspaceOperationsJournal.DeserializeDetails(op.DetailsJson);
+
+        // Validate operation details & metadata-vs-filesystem invariants BEFORE any journal or filesystem mutation.
+        OperationDetailsParseResult parseResult = WorkspaceOperationsJournal.TryParseDetails(op.DetailsJson);
+        if (!TryValidateRestoreDetailsForState(op, parseResult, preRestoreDir, out string? validationErrorCode))
+        {
+            string code = validationErrorCode!;
+            LogInvalidOperationDetails(_logger, op.OperationUuid, op.TargetCompanyId, op.State, code);
+
+            if (op.State is WorkspaceOperationState.LiveBackedUp
+                or WorkspaceOperationState.TargetReplaced
+                or WorkspaceOperationState.RollbackInProgress
+                or WorkspaceOperationState.RegistryCommitted)
+            {
+                // PO-SC-02 Option A: Atomically escalate preserving original details_json bit-for-bit verbatim,
+                // with ZERO filesystem mutations, ZERO forward migration, and ZERO cleanup.
+                await WorkspaceOperationsJournal.EscalateToManualRecoveryPreservingDetailsAsync(
+                        registryConn,
+                        op.OperationUuid,
+                        op.State,
+                        DateTimeOffset.UtcNow,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+
+                return new WorkspaceRecoveryItemResult(
+                    op.OperationUuid,
+                    op.TargetCompanyId,
+                    op.OperationType,
+                    op.State,
+                    WorkspaceOperationState.ManualRecoveryRequired,
+                    WorkspaceRecoveryOutcome.ManualRecoveryRequired,
+                    code);
+            }
+
+            // PO-SC-01 Option A: Registry v1 forbids ManualRecoveryRequired from Staged/Quiesced;
+            // fail closed without touching journal or filesystem (and without acknowledging abandoned mutex).
+            throw new WorkspaceRecoveryException(
+                code,
+                $"Restore operation '{op.OperationUuid}' in pre-swap state '{op.State}' has missing, malformed, or inconsistent recovery metadata; failing closed without modifying journal or files.");
+        }
+
+        WorkspaceOperationDetails details = parseResult.Parsed!.Details;
 
         // 1. Pre-swap interruption (Staged / Quiesced — BKP-FI-01): Live DB never moved.
         if (op.State is WorkspaceOperationState.Staged or WorkspaceOperationState.Quiesced)
@@ -549,7 +610,8 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
             _connectionFactory.ClearPool(liveCompanyDbPath);
             SqliteConnection.ClearAllPools();
 
-            if (details.HadLiveDatabase == true)
+            bool hadLiveDatabase = details.HadLiveDatabase!.Value;
+            if (hadLiveDatabase)
             {
                 string preRestoreDbPath = Path.Combine(preRestoreDir, WorkspacePathGuard.CompanyDatabaseFileName);
                 bool preRestoreExists = _options.PathGuard.SafeFileExists(preRestoreDbPath);
@@ -792,37 +854,404 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
             $"Unexpected non-terminal restore state '{op.State}' for operation '{op.OperationUuid}'.");
     }
 
-    private string? ResolveVerifiedOwnedPartPathIfPresent(
+    private enum OwnedPartResolutionStatus
+    {
+        Absent = 0,
+        Present = 1,
+        Deferred = 2,
+        FailedClosed = 3
+    }
+
+    private sealed record OwnedPartResolutionResult(
+        OwnedPartResolutionStatus Status,
+        string? CanonicalPartPath,
+        string? DiagnosticCode)
+    {
+        public static OwnedPartResolutionResult Absent { get; } = new(OwnedPartResolutionStatus.Absent, null, null);
+
+        public static OwnedPartResolutionResult Present(string canonicalPartPath) =>
+            new(OwnedPartResolutionStatus.Present, canonicalPartPath, null);
+
+        public static OwnedPartResolutionResult Deferred(string diagnosticCode) =>
+            new(OwnedPartResolutionStatus.Deferred, null, diagnosticCode);
+
+        public static OwnedPartResolutionResult FailedClosed(string diagnosticCode) =>
+            new(OwnedPartResolutionStatus.FailedClosed, null, diagnosticCode);
+    }
+
+    private bool TryValidateBackupDetails(
+        WorkspaceOperationRecord op,
+        OperationDetailsParseResult parseResult,
+        out WorkspaceVolumeIdentity? expectedVolume,
+        out string? diagnosticCode)
+    {
+        expectedVolume = null;
+        diagnosticCode = null;
+
+        if (!parseResult.IsValid)
+        {
+            diagnosticCode = parseResult.DiagnosticCode ?? "RECOVERY_DETAILS_MALFORMED_JSON";
+            return false;
+        }
+
+        ParsedOperationDetails parsed = parseResult.Parsed!;
+        WorkspaceOperationDetails details = parsed.Details;
+
+        if (parsed.RecoveryAttemptsState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_DETAILS_MISSING_RECOVERY_ATTEMPTS";
+            return false;
+        }
+
+        if (parsed.RecoveryAttemptsState == JsonPropertyState.ExplicitNull)
+        {
+            diagnosticCode = "RECOVERY_DETAILS_NULL_RECOVERY_ATTEMPTS";
+            return false;
+        }
+
+        if (parsed.IsSameVolumeState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_MISSING_IS_SAME_VOLUME";
+            return false;
+        }
+
+        if (parsed.IsSameVolumeState == JsonPropertyState.ExplicitNull)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_NULL_IS_SAME_VOLUME";
+            return false;
+        }
+
+        if (parsed.HadLiveDatabaseState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_MISSING_HAD_LIVE_PROPERTY";
+            return false;
+        }
+
+        if (parsed.HadLiveDatabaseState == JsonPropertyState.HasValue)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_UNEXPECTED_HAD_LIVE_FLAG";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(op.DestinationArchivePath))
+        {
+            diagnosticCode = "RECOVERY_BACKUP_MISSING_DESTINATION_PATH";
+            return false;
+        }
+
+        bool isSameVolume = details.IsSameVolume!.Value;
+        if (!isSameVolume)
+        {
+            if (parsed.DestinationVolumeGuidState != JsonPropertyState.HasValue
+                || parsed.DestinationVolumeSerialState != JsonPropertyState.HasValue)
+            {
+                diagnosticCode = "RECOVERY_BACKUP_MISSING_VOLUME_IDENTITY";
+                return false;
+            }
+
+            expectedVolume = new WorkspaceVolumeIdentity(
+                details.DestinationVolumeSerial!.Value,
+                details.DestinationVolumeGuid!);
+
+            if (parsed.DestinationTempPartPathState != JsonPropertyState.HasValue)
+            {
+                diagnosticCode = "RECOVERY_BACKUP_MISSING_TEMP_PART_PATH";
+                return false;
+            }
+
+            // Stage 1 (Pre-Probe): Canonical path, containment, and operation UUID ownership check.
+            if (!IsCanonicalPartPathSyntaxMatch(
+                op.DestinationArchivePath,
+                op.OperationUuid,
+                details.DestinationTempPartPath!))
+            {
+                diagnosticCode = "RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH";
+                return false;
+            }
+
+            return true;
+        }
+
+        // Same-volume backup rules.
+        if (parsed.DestinationVolumeGuidState == JsonPropertyState.Absent
+            || parsed.DestinationVolumeSerialState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_MISSING_VOLUME_IDENTITY";
+            return false;
+        }
+
+        bool hasGuid = parsed.DestinationVolumeGuidState == JsonPropertyState.HasValue;
+        bool hasSerial = parsed.DestinationVolumeSerialState == JsonPropertyState.HasValue;
+        if (hasGuid != hasSerial)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_PARTIAL_VOLUME_IDENTITY";
+            return false;
+        }
+
+        if (hasGuid)
+        {
+            WorkspaceVolumeIdentity recordedVolume = new(
+                details.DestinationVolumeSerial!.Value,
+                details.DestinationVolumeGuid!);
+            WorkspaceVolumeIdentity workspaceVolume = _options.PathGuard.WorkspaceVolume;
+
+            if (recordedVolume.VolumeSerialNumber != workspaceVolume.VolumeSerialNumber
+                || !string.Equals(recordedVolume.VolumeGuidPath, workspaceVolume.VolumeGuidPath, StringComparison.OrdinalIgnoreCase))
+            {
+                diagnosticCode = "RECOVERY_BACKUP_SAME_VOLUME_IDENTITY_MISMATCH";
+                return false;
+            }
+
+            expectedVolume = recordedVolume;
+        }
+        else
+        {
+            // Both ExplicitNull on same-volume backup (e.g., historical/minimal same-volume fixture):
+            // bind expectedVolume to WorkspaceVolume so destination-volume verification is NEVER bypassed.
+            expectedVolume = _options.PathGuard.WorkspaceVolume;
+        }
+
+        if (parsed.DestinationTempPartPathState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_MISSING_TEMP_PART_PROPERTY";
+            return false;
+        }
+
+        if (parsed.DestinationTempPartPathState == JsonPropertyState.HasValue)
+        {
+            diagnosticCode = "RECOVERY_BACKUP_UNEXPECTED_TEMP_PART_PATH";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryValidateRestoreDetailsForState(
+        WorkspaceOperationRecord op,
+        OperationDetailsParseResult parseResult,
+        string preRestoreDir,
+        out string? diagnosticCode)
+    {
+        diagnosticCode = null;
+
+        if (!parseResult.IsValid)
+        {
+            diagnosticCode = parseResult.DiagnosticCode ?? "RECOVERY_DETAILS_MALFORMED_JSON";
+            return false;
+        }
+
+        ParsedOperationDetails parsed = parseResult.Parsed!;
+        WorkspaceOperationDetails details = parsed.Details;
+
+        if (parsed.RecoveryAttemptsState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_DETAILS_MISSING_RECOVERY_ATTEMPTS";
+            return false;
+        }
+
+        if (parsed.RecoveryAttemptsState == JsonPropertyState.ExplicitNull)
+        {
+            diagnosticCode = "RECOVERY_DETAILS_NULL_RECOVERY_ATTEMPTS";
+            return false;
+        }
+
+        if (parsed.IsSameVolumeState == JsonPropertyState.Absent)
+        {
+            diagnosticCode = "RECOVERY_RESTORE_MISSING_IS_SAME_VOLUME";
+            return false;
+        }
+
+        if (parsed.IsSameVolumeState == JsonPropertyState.ExplicitNull)
+        {
+            diagnosticCode = "RECOVERY_RESTORE_NULL_IS_SAME_VOLUME";
+            return false;
+        }
+
+        if (details.IsSameVolume != true)
+        {
+            diagnosticCode = "RECOVERY_RESTORE_INVALID_IS_SAME_VOLUME";
+            return false;
+        }
+
+        if (op.State is WorkspaceOperationState.Staged or WorkspaceOperationState.Quiesced)
+        {
+            if (parsed.HadLiveDatabaseState == JsonPropertyState.Absent)
+            {
+                diagnosticCode = "RECOVERY_PRE_SWAP_MISSING_HAD_LIVE_PROPERTY";
+                return false;
+            }
+
+            if (parsed.HadLiveDatabaseState == JsonPropertyState.HasValue)
+            {
+                diagnosticCode = "RECOVERY_PRE_SWAP_UNEXPECTED_HAD_LIVE_FLAG";
+                return false;
+            }
+
+            if (HasAnySqliteBundleFile(preRestoreDir))
+            {
+                diagnosticCode = "RECOVERY_PRE_SWAP_UNEXPECTED_PRE_RESTORE_FILES";
+                return false;
+            }
+
+            return true;
+        }
+
+        if (op.State is WorkspaceOperationState.LiveBackedUp
+            or WorkspaceOperationState.TargetReplaced
+            or WorkspaceOperationState.RollbackInProgress
+            or WorkspaceOperationState.RegistryCommitted)
+        {
+            if (parsed.HadLiveDatabaseState == JsonPropertyState.Absent)
+            {
+                diagnosticCode = "RECOVERY_MISSING_HAD_LIVE_DATABASE";
+                return false;
+            }
+
+            if (parsed.HadLiveDatabaseState == JsonPropertyState.ExplicitNull)
+            {
+                diagnosticCode = "RECOVERY_NULL_HAD_LIVE_DATABASE";
+                return false;
+            }
+
+            if (details.HadLiveDatabase == false && HasAnySqliteBundleFile(preRestoreDir))
+            {
+                diagnosticCode = "RECOVERY_HAD_LIVE_DATABASE_CONTRADICTS_PRE_RESTORE";
+                return false;
+            }
+
+            return true;
+        }
+
+        return true;
+    }
+
+    private static bool HasAnySqliteBundleFile(string directoryPath)
+    {
+        if (!Directory.Exists(directoryPath))
+        {
+            return false;
+        }
+
+        string dbPath = Path.Combine(directoryPath, WorkspacePathGuard.CompanyDatabaseFileName);
+        foreach (string candidate in BackupArchivePackage.GetSqliteBundlePaths(dbPath))
+        {
+            if (File.Exists(candidate))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsCanonicalPartPathSyntaxMatch(
+        string destinationArchivePath,
+        string operationUuid,
+        string recordedTempPartPath)
+    {
+        if (HasUnsafeRawExternalPathSyntax(destinationArchivePath)
+            || HasUnsafeRawExternalPathSyntax(recordedTempPartPath))
+        {
+            return false;
+        }
+
+        string expectedCanonicalDest;
+        string normalizedRecordedPart;
+        try
+        {
+            expectedCanonicalDest = Path.GetFullPath(destinationArchivePath);
+            normalizedRecordedPart = Path.GetFullPath(recordedTempPartPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        if (!string.Equals(recordedTempPartPath, normalizedRecordedPart, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string expectedPartPath = $"{expectedCanonicalDest}.{operationUuid}.part";
+        if (!string.Equals(recordedTempPartPath, expectedPartPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string? expectedParentDir = Path.GetDirectoryName(expectedCanonicalDest);
+        string? recordedParentDir = Path.GetDirectoryName(recordedTempPartPath);
+        if (string.IsNullOrEmpty(expectedParentDir)
+            || !string.Equals(recordedParentDir, expectedParentDir, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        string expectedSuffix = $".{operationUuid}.part";
+        return recordedTempPartPath.EndsWith(expectedSuffix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasUnsafeRawExternalPathSyntax(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)
+            || path.StartsWith(@"\\", StringComparison.Ordinal)
+            || path.StartsWith("//", StringComparison.Ordinal)
+            || path.Contains('\0', StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        if (!Path.IsPathFullyQualified(path))
+        {
+            return true;
+        }
+
+        string[] segments = path.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string segment in segments)
+        {
+            if (segment is "." or "..")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private OwnedPartResolutionResult ResolveOwnedPartForCrossVolumeBackup(
         WorkspaceOperationRecord op,
         WorkspaceOperationDetails details,
         string canonicalDest,
         WorkspaceVolumeIdentity? expectedVolume)
     {
-        if (string.IsNullOrWhiteSpace(details.DestinationTempPartPath))
-        {
-            return null;
-        }
-
-        // Safeguard A: Ownership requires exact match against deterministic <dest>.<op_uuid>.part derivation.
+        // Stage 3: Live PathGuard validation (reparse-point & canonical containment) on derived AND recorded .part paths.
         ValidatedExternalArchivePath derivedPart;
+        ValidatedExternalArchivePath validatedRecordedPart;
         try
         {
             derivedPart = _options.PathGuard.GetCrossVolumePartFilePath(canonicalDest, op.OperationUuid);
+            validatedRecordedPart = _options.PathGuard.ValidateExternalArchivePath(details.DestinationTempPartPath!);
         }
         catch (UnsafeWorkspacePathException)
         {
-            return null;
+            return OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH");
         }
 
-        if (!string.Equals(details.DestinationTempPartPath, derivedPart.CanonicalPath, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(validatedRecordedPart.CanonicalPath, derivedPart.CanonicalPath, StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_PATH_MISMATCH");
         }
 
+        // Stage 4: Probe .part availability on verified original volume with explicit discriminated status.
         ExternalArchiveAvailabilityProbeResult partProbe = _availabilityProbe(derivedPart.CanonicalPath, expectedVolume);
-        return partProbe.Status == ExternalArchiveAvailabilityStatus.AvailableFileExists
-            ? derivedPart.CanonicalPath
-            : null;
+        return partProbe.Status switch
+        {
+            ExternalArchiveAvailabilityStatus.AvailableFileExists => OwnedPartResolutionResult.Present(derivedPart.CanonicalPath),
+            ExternalArchiveAvailabilityStatus.AvailableFileMissing => OwnedPartResolutionResult.Absent,
+            ExternalArchiveAvailabilityStatus.VolumeUnavailable or ExternalArchiveAvailabilityStatus.TemporarilyInaccessible =>
+                OwnedPartResolutionResult.Deferred(partProbe.DiagnosticCode ?? "DESTINATION_VOLUME_UNAVAILABLE"),
+            ExternalArchiveAvailabilityStatus.UnsafePath => OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH"),
+            _ => OwnedPartResolutionResult.FailedClosed("RECOVERY_BACKUP_TEMP_PART_UNSAFE_PATH")
+        };
     }
 
     private async Task<(bool IsValid, string? ArchiveSha256, string DiagnosticCode, bool HitDiskFull)> VerifyArchiveInIsolatedTempAsync(
@@ -1096,5 +1525,16 @@ public sealed partial class WorkspaceRecoveryService : IWorkspaceRecoveryService
         Level = LogLevel.Warning,
         Message = "Post-RegistryCommitted forward migration failed during recovery. OperationUuid={OperationUuid} ExceptionType={ExceptionType}")]
     private static partial void LogForwardMigrationDeferredDuringRecovery(ILogger logger, string operationUuid, string exceptionType);
+
+    [LoggerMessage(
+        EventId = 9425,
+        Level = LogLevel.Error,
+        Message = "Workspace recovery detected missing, malformed, or inconsistent operation details; failing closed without filesystem cleanup. OperationUuid={OperationUuid} CompanyId={CompanyId} State={OperationState} Code={DiagnosticCode}")]
+    private static partial void LogInvalidOperationDetails(
+        ILogger logger,
+        string operationUuid,
+        string companyId,
+        WorkspaceOperationState operationState,
+        string diagnosticCode);
 }
 
