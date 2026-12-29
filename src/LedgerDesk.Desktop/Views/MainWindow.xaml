@@ -24,7 +24,7 @@
                        FontSize="28"
                        FontWeight="SemiBold"
                        Foreground="#111827" />
-            <TextBlock Text="Offline-First Double-Entry Accounting &amp; Inventory — Phase 8 Milestone 1 Shell"
+            <TextBlock Text="Offline-First Double-Entry Accounting &amp; Inventory — Phase 9 Persistence Shell"
                        FontSize="13"
                        Foreground="#4B5563"
                        Margin="0,4,0,0" />
@@ -38,7 +38,7 @@
                 Padding="18"
                 Margin="0,0,0,16">
             <StackPanel>
-                <TextBlock Text="Startup &amp; Dependency Injection Status"
+                <TextBlock Text="Startup Recovery &amp; Dependency Injection Status"
                            FontSize="15"
                            FontWeight="SemiBold"
                            Foreground="#111827"
@@ -47,6 +47,11 @@
                            FontSize="14"
                            Foreground="#065F46"
                            FontWeight="Medium"
+                           TextWrapping="Wrap" />
+                <TextBlock Text="{Binding StartupRecoveryMessage}"
+                           FontSize="13"
+                           Foreground="#92400E"
+                           Margin="0,8,0,0"
                            TextWrapping="Wrap" />
                 <TextBlock Text="{Binding ReportingStatus}"
                            FontSize="12.5"
@@ -94,7 +99,7 @@
                     DockPanel.Dock="Right"
                     Padding="14,7"
                     FontWeight="Medium" />
-            <TextBlock Text="Milestone 1 Foundation Verified — Zero business logic in WPF code-behind."
+            <TextBlock Text="Phase 9 Persistence &amp; Startup Recovery Wired — Zero business or persistence logic in WPF views."
                        VerticalAlignment="Center"
                        Foreground="#6B7280"
                        FontSize="12" />

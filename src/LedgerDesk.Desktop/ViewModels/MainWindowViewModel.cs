@@ -1,6 +1,7 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LedgerDesk.Application.Abstractions;
+using LedgerDesk.Desktop.Startup;
 using LedgerDesk.Domain.Common;
 using LedgerDesk.Reporting.Exports;
 using Microsoft.Extensions.Logging;
@@ -9,7 +10,8 @@ namespace LedgerDesk.Desktop.ViewModels;
 
 /// <summary>
 /// Shell ViewModel for the main desktop window.
-/// Depends exclusively on Application and Reporting abstractions (enforced by ARCH-TEST-04).
+/// Depends exclusively on Application, Reporting, Domain, and Persistence-free Desktop startup
+/// contracts (enforced by ARCH-TEST-04).
 /// </summary>
 public sealed partial class MainWindowViewModel : ObservableObject
 {
@@ -18,10 +20,16 @@ public sealed partial class MainWindowViewModel : ObservableObject
     private readonly ILogger<MainWindowViewModel> _logger;
 
     [ObservableProperty]
-    private string _windowTitle = $"{LedgerDeskConstants.ApplicationName} — Accounting Foundation (Milestone 1)";
+    private string _windowTitle = $"{LedgerDeskConstants.ApplicationName} — Offline Accounting Foundation (Phase 9)";
 
     [ObservableProperty]
     private string _statusMessage = "Initializing application services...";
+
+    [ObservableProperty]
+    private string _startupRecoveryMessage = "Pending startup crash-recovery verification...";
+
+    [ObservableProperty]
+    private DesktopStartupBannerSeverity _startupBannerSeverity = DesktopStartupBannerSeverity.None;
 
     [ObservableProperty]
     private string _frameworkInfo = "Detecting runtime...";
@@ -48,6 +56,13 @@ public sealed partial class MainWindowViewModel : ObservableObject
         _logger = Guard.NotNull(logger);
     }
 
+    public void ApplyStartupOutcome(DesktopStartupOutcome outcome)
+    {
+        Guard.NotNull(outcome);
+        StartupRecoveryMessage = outcome.UserMessage;
+        StartupBannerSeverity = outcome.BannerSeverity;
+    }
+
     [RelayCommand]
     private async Task RefreshStatusAsync(CancellationToken cancellationToken)
     {
@@ -65,7 +80,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
         ReportingStatus = reportSummary;
         StatusMessage = snapshot.IsRegistryInitialized
             ? $"Offline workspace ready ({snapshot.RegisteredCompanyCount} active company/companies)."
-            : "Offline shell ready. Company persistence migrations activate in Milestone 3.";
+            : "Offline workspace shell ready (registry not yet initialized).";
         IsReady = true;
 
         LogShellInitialized(_logger, snapshot.FrameworkDescription, snapshot.IsRegistryInitialized);
