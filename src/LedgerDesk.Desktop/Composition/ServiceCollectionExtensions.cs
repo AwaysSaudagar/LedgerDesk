@@ -141,12 +141,14 @@ public static class ServiceCollectionExtensions
         services.AddTransient<IApplicationHealthReportQuery, ApplicationHealthReportQuery>();
 
         // Application services (P10.1a: TimeProvider, redaction policy, and audited company settings;
-        // P10.1b: fail-closed financial year privilege policy and audited financial year service)
+        // P10.1b: fail-closed financial year privilege policy and audited financial year service;
+        // P10.1c: audited & FY-guarded document series service)
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(CompanySettingRedactionPolicy.CreateDefault());
         services.AddTransient<ICompanySettingsService, CompanySettingsService>();
         services.AddSingleton<IFinancialYearPrivilegePolicy, FailClosedFinancialYearPrivilegePolicy>();
         services.AddTransient<IFinancialYearService, FinancialYearService>();
+        services.AddTransient<IDocumentSeriesService, DocumentSeriesService>();
         services.AddTransient<IWorkspaceDiagnosticsService, WorkspaceDiagnosticsService>();
 
         // Reporting adapters (consume Application abstractions only — zero DataAccess ref)
@@ -211,6 +213,7 @@ public static class ServiceCollectionExtensions
         }
 
         _ = serviceProvider.GetRequiredService<IFinancialYearService>();
+        _ = serviceProvider.GetRequiredService<IDocumentSeriesService>();
         _ = serviceProvider.GetRequiredService<IWorkspaceDiagnosticsService>();
         _ = serviceProvider.GetRequiredService<IReportExportCoordinator>();
         _ = serviceProvider.GetRequiredService<DesktopStartupCoordinator>();

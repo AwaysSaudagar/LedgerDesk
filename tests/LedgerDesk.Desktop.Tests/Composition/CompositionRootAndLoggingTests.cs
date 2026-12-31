@@ -477,6 +477,97 @@ public sealed class CompositionRootAndLoggingTests
         }
     }
 
+    [Fact]
+    public async Task T_P101C_01_CompositionRoot_ResolvesDocumentSeriesService_WithExpectedTransientLifetimeAndBoundary()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101c_di1_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            await using (ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                }))
+            {
+                // DEC-P95-05 remains enforced: direct IUnitOfWork is never registered.
+                Assert.Null(provider.GetService<IUnitOfWork>());
+
+                // IDocumentSeriesService is transient and binds to concrete DocumentSeriesService.
+                IDocumentSeriesService ds1 = provider.GetRequiredService<IDocumentSeriesService>();
+                IDocumentSeriesService ds2 = provider.GetRequiredService<IDocumentSeriesService>();
+                Assert.IsType<DocumentSeriesService>(ds1);
+                Assert.IsType<DocumentSeriesService>(ds2);
+                Assert.NotSame(ds1, ds2);
+            }
+
+            // Synchronous disposal compatibility for WPF OnExit.
+            using ServiceProvider syncProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+            Assert.IsType<DocumentSeriesService>(syncProvider.GetRequiredService<IDocumentSeriesService>());
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void T_P101C_02_CompositionRoot_VerifySmokeTestComposition_ValidatesDocumentSeriesServiceRegistration()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101c_di2_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            using ServiceProvider validProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+
+            LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(validProvider);
+
+            // Removing IDocumentSeriesService must fail smoke verification cleanly.
+            ServiceCollection missingSeriesService = new();
+            missingSeriesService.AddLedgerDeskDesktop(options, serilogLogger);
+            ServiceDescriptor? dsDescriptor = missingSeriesService.FirstOrDefault(
+                static d => d.ServiceType == typeof(IDocumentSeriesService));
+            Assert.NotNull(dsDescriptor);
+            missingSeriesService.Remove(dsDescriptor);
+
+            using ServiceProvider missingProvider = missingSeriesService.BuildServiceProvider();
+            Assert.Throws<InvalidOperationException>(
+                () => LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(missingProvider));
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
     private sealed class TestOnlyPermissivePrivilegePolicy : IFinancialYearPrivilegePolicy
     {
         public Task<FinancialYearPrivilegeDecision> AuthorizeReopenAsync(

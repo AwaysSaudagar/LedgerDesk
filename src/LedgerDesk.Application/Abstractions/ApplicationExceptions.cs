@@ -81,7 +81,32 @@ public partial class ApplicationServiceException : InvalidOperationException
             ["FY_ALREADY_OPEN"] = "The financial year is already open.",
             ["FY_LOCK_UNPOSTED_DRAFTS_EXIST"] = "The financial year cannot be locked while unposted draft or validated documents exist.",
             ["FY_REOPEN_AUTHORIZATION_UNAVAILABLE"] = "Privileged financial year reopening is unavailable because verified operator authorization is not configured.",
-            ["FY_LOCK_DATE_IN_FUTURE"] = "The operational financial year lock date cannot be in the future."
+            ["FY_LOCK_DATE_IN_FUTURE"] = "The operational financial year lock date cannot be in the future.",
+
+            ["DOC_SERIES_OPERATION_FAILED"] = "The document series operation failed.",
+            ["DOC_SERIES_STORAGE_IO_FAILED"] = "The document series operation failed due to a storage I/O error.",
+            ["DOC_SERIES_TRANSACTION_OUTCOME_UNKNOWN"] = "The document series transaction outcome could not be confirmed. Do not automatically retry; verify current state before taking further action.",
+            ["DOC_SERIES_COMMITTED_WORKSPACE_LOCK_RELEASE_FAILED"] = "The document series change was committed, but releasing the workspace lock failed. Do not retry the mutation; workspace recovery may be required.",
+            ["DOC_SERIES_COMMITTED_DISPOSAL_FAILED"] = "The document series change was committed, but releasing database resources failed. Do not retry the mutation.",
+            ["DOC_SERIES_WORKSPACE_LOCK_RELEASE_FAILED"] = "Releasing the workspace lock failed after the document series operation.",
+            ["DOC_SERIES_REQUEST_REQUIRED"] = "A document series request is required.",
+            ["DOC_SERIES_ID_INVALID"] = "The document series identifier must be a positive integer.",
+            ["DOC_SERIES_TYPE_INVALID"] = "The document series type is not supported.",
+            ["DOC_SERIES_RESET_POLICY_INVALID"] = "The document series reset policy is not supported.",
+            ["DOC_SERIES_PREFIX_INVALID"] = "The document series prefix contains prohibited control characters, invalid Unicode surrogates, or leading or trailing whitespace.",
+            ["DOC_SERIES_PREFIX_TOO_LONG"] = "The document series prefix exceeds the maximum permitted length of 32 characters.",
+            ["DOC_SERIES_PADDING_INVALID"] = "The document series padding length must be between 0 and 12.",
+            ["DOC_SERIES_NEXT_NUMBER_INVALID"] = "The document series next number must be a positive integer.",
+            ["DOC_SERIES_DUPLICATE_PREFIX"] = "A document series with the same financial year, document type, and prefix already exists.",
+            ["DOC_SERIES_RETIRED"] = "The target document series is retired and cannot be modified or used for allocation.",
+            ["DOC_SERIES_DEFAULT_NOT_FOUND"] = "No active default document series is configured for the specified financial year and document type.",
+            ["DOC_SERIES_NEXT_NUMBER_DECREASE_FORBIDDEN"] = "The document series next number cannot be decreased.",
+            ["DOC_SERIES_NEVER_BELOW_CONTINUOUS_FLOOR"] = "A continuous Never-reset document series cannot be set below the active continuous sequence floor.",
+            ["DOC_SERIES_IN_USE_RETIRE_REQUIRED"] = "The document series has recorded allocation usage and cannot be deleted or change reset policy; retire it instead.",
+            ["DOC_SERIES_HISTORICAL_USAGE_RETIRE_REQUIRED"] = "Matching or indeterminate historical issued documents exist for this document series; retire it instead.",
+            ["DOC_SERIES_NEVER_RESERVATION_RETIRE_REQUIRED"] = "This Never-reset document series preserves a manually advanced sequence reservation above sibling series; retire it instead.",
+            ["DOC_SERIES_COLLISION"] = "The candidate formatted document number collides with an existing issued document.",
+            ["DOC_SERIES_OVERFLOW"] = "The document series counter has reached its maximum representable integer value."
         }.ToFrozenDictionary(StringComparer.Ordinal);
 
     private protected ApplicationServiceException(string errorCode, string fixedTemplateMessage)

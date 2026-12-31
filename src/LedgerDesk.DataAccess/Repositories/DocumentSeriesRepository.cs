@@ -5,6 +5,7 @@ using LedgerDesk.Domain.Accounting;
 using LedgerDesk.Domain.Common;
 using LedgerDesk.Persistence.Mapping;
 using LedgerDesk.Persistence.Transactions;
+using Microsoft.Data.Sqlite;
 
 namespace LedgerDesk.DataAccess.Repositories;
 
@@ -849,6 +850,142 @@ public sealed class DocumentSeriesRepository : IDocumentSeriesRepository
             cancellationToken);
     }
 
+    public Task<DocumentSeriesUsageSummaryRecord?> GetUsageSummaryAsync(
+        string companyId,
+        long seriesId,
+        CancellationToken cancellationToken = default)
+    {
+        return DapperRepositoryHelper.ExecuteReadOnlyAsync(
+            _unitOfWorkFactory,
+            companyId,
+            "DocumentSeries.GetUsageSummary",
+            (conn, ct) => BuildUsageSummaryAsync(conn, transaction: null, seriesId, ct),
+            cancellationToken);
+    }
+
+    public Task<DocumentSeriesUsageSummaryRecord?> GetUsageSummaryAsync(
+        IUnitOfWork unitOfWork,
+        long seriesId,
+        CancellationToken cancellationToken = default)
+    {
+        return DapperRepositoryHelper.ExecuteWithUnitOfWorkAsync(
+            unitOfWork,
+            "DocumentSeries.GetUsageSummary",
+            requireActiveTransaction: false,
+            (ctx, ct) => BuildUsageSummaryAsync(ctx.Connection, ctx.Transaction, seriesId, ct),
+            cancellationToken);
+    }
+
+    public Task<bool> HasIssuedDocumentCollisionAsync(
+        IUnitOfWork unitOfWork,
+        DocumentSeriesType documentType,
+        long financialYearId,
+        DocumentSeriesResetPolicy resetPolicy,
+        string formattedNumber,
+        CancellationToken cancellationToken = default)
+    {
+        Guard.NotNull(formattedNumber);
+        ValidateEnumValues(documentType, resetPolicy);
+
+        return DapperRepositoryHelper.ExecuteWithUnitOfWorkAsync(
+            unitOfWork,
+            "DocumentSeries.HasIssuedDocumentCollision",
+            requireActiveTransaction: false,
+            (ctx, ct) => HasIssuedDocumentCollisionCoreAsync(
+                ctx.Connection,
+                ctx.Transaction,
+                documentType,
+                financialYearId,
+                resetPolicy,
+                formattedNumber,
+                ct),
+            cancellationToken);
+    }
+
+    private static async Task<DocumentSeriesUsageSummaryRecord?> BuildUsageSummaryAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        long seriesId,
+        CancellationToken ct)
+    {
+        DocumentSeriesRecord? current = await DapperRepositoryHelper.QuerySingleOrDefaultAsync<DocumentSeriesRecord>(
+            connection,
+            transaction,
+            SelectByIdSql,
+            new { SeriesId = seriesId },
+            ct).ConfigureAwait(false);
+
+        if (current is null)
+        {
+            return null;
+        }
+
+        bool hasHistoricalOrIndeterminateUsage = await HasHistoricalOrIndeterminateUsageCoreAsync(
+            connection,
+            transaction,
+            current,
+            ct).ConfigureAwait(false);
+
+        bool hasNeverReservationAboveSiblings = false;
+        if (current.ResetPolicy == DocumentSeriesResetPolicy.Never && current.NextNumber > 1L)
+        {
+            long siblingCandidateFloor = await DapperRepositoryHelper.ExecuteScalarAsync<long>(
+                connection,
+                transaction,
+                SelectNeverSiblingCandidateFloorSql,
+                new
+                {
+                    DocumentType = current.DocumentType,
+                    SeriesId = current.SeriesId
+                },
+                ct).ConfigureAwait(false);
+
+            hasNeverReservationAboveSiblings = current.NextNumber > siblingCandidateFloor;
+        }
+
+        long effectiveNextCandidate;
+        if (current.ResetPolicy == DocumentSeriesResetPolicy.Never)
+        {
+            long groupCandidate = await DapperRepositoryHelper.ExecuteScalarAsync<long>(
+                connection,
+                transaction,
+                SelectNeverContinuousCandidateSql,
+                new { DocumentType = current.DocumentType },
+                ct).ConfigureAwait(false);
+
+            effectiveNextCandidate = Math.Max(current.NextNumber, groupCandidate);
+        }
+        else
+        {
+            effectiveNextCandidate = current.NextNumber;
+        }
+
+        string effectiveNextFormattedNumber = FormatDocumentNumber(
+            current.Prefix,
+            effectiveNextCandidate,
+            current.PaddingLength);
+
+        bool hasEffectiveCandidateCollision = await HasIssuedDocumentCollisionCoreAsync(
+            connection,
+            transaction,
+            current.DocumentType,
+            current.FinancialYearId,
+            current.ResetPolicy,
+            effectiveNextFormattedNumber,
+            ct).ConfigureAwait(false);
+
+        return new DocumentSeriesUsageSummaryRecord
+        {
+            SeriesId = current.SeriesId,
+            AllocatedCount = current.AllocatedCount,
+            HasHistoricalOrIndeterminateUsage = hasHistoricalOrIndeterminateUsage,
+            HasNeverReservationAboveSiblings = hasNeverReservationAboveSiblings,
+            EffectiveNextCandidate = effectiveNextCandidate,
+            EffectiveNextFormattedNumber = effectiveNextFormattedNumber,
+            HasEffectiveCandidateCollision = hasEffectiveCandidateCollision
+        };
+    }
+
     private static async Task EnsureSeriesCanDeleteOrChangePolicyAsync(
         ISqliteTransactionContext ctx,
         DocumentSeriesRecord current,
@@ -897,8 +1034,25 @@ public sealed class DocumentSeriesRepository : IDocumentSeriesRepository
         }
     }
 
-    private static async Task<bool> HasIssuedDocumentCollisionAsync(
+    private static Task<bool> HasIssuedDocumentCollisionAsync(
         ISqliteTransactionContext ctx,
+        DocumentSeriesType documentType,
+        long financialYearId,
+        DocumentSeriesResetPolicy resetPolicy,
+        string formattedNumber,
+        CancellationToken ct) =>
+        HasIssuedDocumentCollisionCoreAsync(
+            ctx.Connection,
+            ctx.Transaction,
+            documentType,
+            financialYearId,
+            resetPolicy,
+            formattedNumber,
+            ct);
+
+    private static async Task<bool> HasIssuedDocumentCollisionCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
         DocumentSeriesType documentType,
         long financialYearId,
         DocumentSeriesResetPolicy resetPolicy,
@@ -913,8 +1067,8 @@ public sealed class DocumentSeriesRepository : IDocumentSeriesRepository
         string sql = BuildCollisionSql(tableName, numberColumn, typeFilterColumn, fyScoped);
 
         long? exists = await DapperRepositoryHelper.ExecuteScalarAsync<long?>(
-            ctx.Connection,
-            ctx.Transaction,
+            connection,
+            transaction,
             sql,
             new
             {
@@ -927,8 +1081,19 @@ public sealed class DocumentSeriesRepository : IDocumentSeriesRepository
         return exists.HasValue;
     }
 
-    private static async Task<bool> HasHistoricalOrIndeterminateUsageAsync(
+    private static Task<bool> HasHistoricalOrIndeterminateUsageAsync(
         ISqliteTransactionContext ctx,
+        DocumentSeriesRecord series,
+        CancellationToken ct) =>
+        HasHistoricalOrIndeterminateUsageCoreAsync(
+            ctx.Connection,
+            ctx.Transaction,
+            series,
+            ct);
+
+    private static async Task<bool> HasHistoricalOrIndeterminateUsageCoreAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
         DocumentSeriesRecord series,
         CancellationToken ct)
     {
@@ -941,8 +1106,8 @@ public sealed class DocumentSeriesRepository : IDocumentSeriesRepository
         string sql = BuildHistoricalUsageSql(tableName, numberColumn, typeFilterColumn, fyScoped, hasNonEmptyPrefix);
 
         long? exists = await DapperRepositoryHelper.ExecuteScalarAsync<long?>(
-            ctx.Connection,
-            ctx.Transaction,
+            connection,
+            transaction,
             sql,
             new
             {

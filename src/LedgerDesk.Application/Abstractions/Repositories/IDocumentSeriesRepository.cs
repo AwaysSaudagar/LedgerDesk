@@ -50,6 +50,44 @@ public sealed record AllocatedDocumentNumberRecord(
     string FormattedNumber);
 
 /// <summary>
+/// Factual usage, reservation, and current-configuration effective-candidate collision snapshot
+/// for a single persisted <c>document_series</c> row (<c>DEC-P101C-05</c> Option A).
+/// </summary>
+/// <remarks>
+/// Contains factual evidence only; does not evaluate financial-year lock status and makes no
+/// claim that any target reset-policy or metadata transition is collision-free.
+/// <c>DocumentSeriesService</c> evaluates physical deletion and reset-policy changes independently.
+/// </remarks>
+public sealed record DocumentSeriesUsageSummaryRecord
+{
+    public required long SeriesId { get; init; }
+
+    public required long AllocatedCount { get; init; }
+
+    public required bool HasHistoricalOrIndeterminateUsage { get; init; }
+
+    public required bool HasNeverReservationAboveSiblings { get; init; }
+
+    public required long EffectiveNextCandidate { get; init; }
+
+    public required string EffectiveNextFormattedNumber { get; init; }
+
+    public required bool HasEffectiveCandidateCollision { get; init; }
+
+    /// <summary>
+    /// Factual summary indicating strictly whether the row satisfies the three unused-series
+    /// physical-deletion preconditions (<c>AllocatedCount == 0</c>, zero matching/indeterminate
+    /// historical issued documents, and not blocked by <c>UQ-P93B3-03</c> Option 2 reservation
+    /// preservation). Does NOT check financial-year lock status and does NOT imply that changing
+    /// <c>reset_policy</c> is safe.
+    /// </summary>
+    public bool MeetsUnusedPhysicalDeletionGuards =>
+        AllocatedCount == 0L
+        && !HasHistoricalOrIndeterminateUsage
+        && !HasNeverReservationAboveSiblings;
+}
+
+/// <summary>
 /// Repository contract for <c>document_series</c> in a company SQLite database
 /// (<c>PO-1</c>, <c>DEC-P93B3-05</c>, <c>DEC-P93B3-06</c>, <c>UQ-P93B3-03</c> Option 2).
 /// </summary>
@@ -178,6 +216,41 @@ public interface IDocumentSeriesRepository : IRepository
     Task<long> GetNextContinuousSequenceAsync(
         IUnitOfWork unitOfWork,
         DocumentSeriesType documentType,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns a factual usage, reservation, and current-configuration collision snapshot for
+    /// <paramref name="seriesId"/> using a standalone locked read-only session, or <c>null</c>
+    /// if no matching row exists (<c>DEC-P101C-05</c> Option A).
+    /// </summary>
+    Task<DocumentSeriesUsageSummaryRecord?> GetUsageSummaryAsync(
+        string companyId,
+        long seriesId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Returns a factual usage, reservation, and current-configuration collision snapshot for
+    /// <paramref name="seriesId"/> inside the caller's active <see cref="IUnitOfWork"/> snapshot,
+    /// or <c>null</c> if no matching row exists (<c>DEC-P101C-05</c> Option A).
+    /// </summary>
+    Task<DocumentSeriesUsageSummaryRecord?> GetUsageSummaryAsync(
+        IUnitOfWork unitOfWork,
+        long seriesId,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Checks whether <paramref name="formattedNumber"/> collides with an existing issued document
+    /// across the authoritative five-table matrix within the caller's active <see cref="IUnitOfWork"/>
+    /// (<c>PerFinancialYear</c> scoped to <paramref name="financialYearId"/>; <c>Never</c> scoped across
+    /// all financial years; <c>ManualJournal</c> spanning all <c>journal_entries</c> rows regardless of
+    /// <c>source_type</c>; <c>DEC-P101C-05</c> Option A).
+    /// </summary>
+    Task<bool> HasIssuedDocumentCollisionAsync(
+        IUnitOfWork unitOfWork,
+        DocumentSeriesType documentType,
+        long financialYearId,
+        DocumentSeriesResetPolicy resetPolicy,
+        string formattedNumber,
         CancellationToken cancellationToken = default);
 }
 

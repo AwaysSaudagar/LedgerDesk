@@ -329,6 +329,140 @@ public sealed class ArchitectureBoundaryTests
         Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(typeof(SyntheticNonAllowedNested), exactAllowedTopLevelTypes));
     }
 
+    /// <summary>
+    /// Enforces <c>DEC-P10-06</c> Option A across ALL seven production assemblies with zero namespace filtering
+    /// and an exact <see cref="Type"/>-identity allowlist for <see cref="IDocumentSeriesRepository"/> and
+    /// <see cref="DocumentSeriesRepository"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Detection scope:</b> Scans every type returned by <see cref="Assembly.GetTypes()"/> across
+    /// <c>LedgerDesk.Domain</c>, <c>LedgerDesk.Calculations</c>, <c>LedgerDesk.Application</c>,
+    /// <c>LedgerDesk.Persistence</c>, <c>LedgerDesk.DataAccess</c>, <c>LedgerDesk.Reporting</c>, and
+    /// <c>LedgerDesk.Desktop</c> for static metadata references to <see cref="IDocumentSeriesRepository"/> or
+    /// <see cref="DocumentSeriesRepository"/> across base types, implemented interfaces, fields, properties,
+    /// events, constructors (parameters and declared locals), methods (return types, parameters, generic
+    /// constraints, and declared locals), type generic constraints, generic arguments, and element types.
+    /// </para>
+    /// <para>
+    /// <b>Honest boundaries &amp; limitations:</b> This reflection guard prevents accidental compile-time /
+    /// static-type dependency bypasses across the entire production codebase. Ordinary reflection metadata
+    /// inspection does <b>not</b> disassemble arbitrary method-body IL opcodes (such as bare <c>ldtoken</c> or
+    /// generic method call instructions without locals), nor does it prevent raw SQL (<c>SqliteCommand</c>)
+    /// against <c>company.db</c>, dynamic runtime reflection or string-based DI resolution
+    /// (<c>IServiceProvider.GetService(Type.GetType(...))</c>), or misuse inside an allowlisted type itself.
+    /// </para>
+    /// </remarks>
+    [Fact]
+    public void ARCH_TEST_08_AllProductionAssemblies_RestrictDocumentSeriesRepositoryDependenciesToExactAllowlist()
+    {
+        Assembly[] allProductionAssemblies =
+        [
+            DomainAssembly,
+            CalculationsAssembly,
+            ApplicationAssembly,
+            PersistenceAssembly,
+            DataAccessAssembly,
+            ReportingAssembly,
+            DesktopAssembly
+        ];
+
+        // Exact top-level Type identity allowlist for P10.1c ONLY (DEC-P10-06 Option A).
+        // Zero namespace exemptions; future services (P10.1d CompanyProvisioningService, P10.2+ posting)
+        // are deliberately NOT pre-authorized.
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(IDocumentSeriesRepository),
+            typeof(DocumentSeriesRepository),
+            typeof(ServiceCollectionExtensions),
+            typeof(DocumentSeriesService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(IDocumentSeriesRepository),
+            typeof(DocumentSeriesRepository)
+        ];
+
+        List<string> violations = [];
+        int totalTypesScanned = 0;
+
+        foreach (Assembly assembly in allProductionAssemblies)
+        {
+            Type[] assemblyTypes = assembly.GetTypes();
+            Assert.NotEmpty(assemblyTypes);
+
+            foreach (Type type in assemblyTypes)
+            {
+                totalTypesScanned++;
+                if (IsTypeAllowedToReferenceFinancialYearRepository(type, exactAllowedTopLevelTypes))
+                {
+                    continue;
+                }
+
+                InspectTypeForExactTargetDependencies(type, guardedTargetTypes, violations);
+            }
+        }
+
+        Assert.True(totalTypesScanned > 0);
+        Assert.True(
+            violations.Count == 0,
+            $"ARCH-TEST-08 (DEC-P10-06 Option A) violation(s) — unauthorized production dependency on IDocumentSeriesRepository/DocumentSeriesRepository:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [Fact]
+    public void ARCH_TEST_08_StaticDependencyScanner_DetectsSyntheticDocumentSeriesViolationsAcrossInspectedMetadataShapes()
+    {
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(IDocumentSeriesRepository),
+            typeof(DocumentSeriesRepository),
+            typeof(ServiceCollectionExtensions),
+            typeof(DocumentSeriesService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(IDocumentSeriesRepository),
+            typeof(DocumentSeriesRepository)
+        ];
+
+        Type[] violatingSyntheticTypes =
+        [
+            typeof(SyntheticDocSeriesCtorParamViolation),
+            typeof(SyntheticDocSeriesFieldViolation),
+            typeof(SyntheticDocSeriesPropertyViolation),
+            typeof(SyntheticDocSeriesMethodParamViolation),
+            typeof(SyntheticDocSeriesReturnTypeViolation),
+            typeof(SyntheticDocSeriesGenericWrapperViolation),
+            typeof(SyntheticDocSeriesConcreteRepositoryViolation),
+            typeof(SyntheticDocSeriesBaseTypeViolation),
+            typeof(SyntheticDocSeriesEventViolation)
+        ];
+
+        foreach (Type violatingType in violatingSyntheticTypes)
+        {
+            Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(violatingType, exactAllowedTopLevelTypes));
+            List<string> violations = [];
+            InspectTypeForExactTargetDependencies(violatingType, guardedTargetTypes, violations);
+            Assert.NotEmpty(violations);
+        }
+
+        List<string> cleanViolations = [];
+        InspectTypeForExactTargetDependencies(typeof(SyntheticCleanType), guardedTargetTypes, cleanViolations);
+        Assert.Empty(cleanViolations);
+
+        // Compiler-generated nested types of DocumentSeriesService are allowed strictly because
+        // their outermost declaring type is in the exact 4-type allowlist.
+        Type? dsServiceCompilerNested = typeof(DocumentSeriesService)
+            .GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(static t => t.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false));
+        Assert.NotNull(dsServiceCompilerNested);
+        Assert.True(IsTypeAllowedToReferenceFinancialYearRepository(dsServiceCompilerNested, exactAllowedTopLevelTypes));
+
+        Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(typeof(SyntheticNonAllowedNested), exactAllowedTopLevelTypes));
+    }
+
     [Fact]
     public void ProjectReferenceGraph_IsStrictlyAcyclicAndMatchesAuthoritativeMatrix()
     {
@@ -798,6 +932,53 @@ public sealed class ArchitectureBoundaryTests
     private sealed class SyntheticNonAllowedNested
     {
         public string Value { get; init; } = string.Empty;
+    }
+
+    private sealed class SyntheticDocSeriesCtorParamViolation(IDocumentSeriesRepository repo)
+    {
+        public int Touch() => repo.GetHashCode();
+    }
+
+    private sealed class SyntheticDocSeriesFieldViolation(object? raw)
+    {
+        private readonly IDocumentSeriesRepository? _repo = raw as IDocumentSeriesRepository;
+        public bool HasRepo() => _repo is not null;
+    }
+
+    private sealed class SyntheticDocSeriesPropertyViolation
+    {
+        public IDocumentSeriesRepository? Repo { get; init; }
+    }
+
+    private sealed class SyntheticDocSeriesMethodParamViolation
+    {
+        public static int Inspect(IDocumentSeriesRepository repo) => repo.GetHashCode();
+    }
+
+    private sealed class SyntheticDocSeriesReturnTypeViolation
+    {
+        public static IDocumentSeriesRepository? Resolve() => null;
+    }
+
+    private sealed class SyntheticDocSeriesGenericWrapperViolation
+    {
+        public Lazy<IDocumentSeriesRepository>? Wrapper { get; init; }
+    }
+
+    private sealed class SyntheticDocSeriesConcreteRepositoryViolation(object? raw)
+    {
+        private readonly DocumentSeriesRepository? _concrete = raw as DocumentSeriesRepository;
+        public bool HasConcrete() => _concrete is not null;
+    }
+
+    private sealed class SyntheticDocSeriesBaseTypeViolation : SyntheticGenericBase<IDocumentSeriesRepository>
+    {
+    }
+
+    private sealed class SyntheticDocSeriesEventViolation
+    {
+        public event Action<IDocumentSeriesRepository>? RepositoryResolved;
+        public void Raise(IDocumentSeriesRepository repo) => RepositoryResolved?.Invoke(repo);
     }
 }
 
