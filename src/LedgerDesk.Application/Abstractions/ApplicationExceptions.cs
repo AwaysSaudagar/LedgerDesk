@@ -6,8 +6,13 @@ namespace LedgerDesk.Application.Abstractions;
 
 /// <summary>
 /// Base application-layer exception enforcing a fixed static error-code-to-message catalog
-/// with zero arbitrary caller-supplied public messages and strict inner-exception filtering.
+/// with zero arbitrary caller-supplied public messages and fail-closed inner-exception discarding.
 /// </summary>
+/// <remarks>
+/// Public factories unconditionally discard caller-supplied inner exceptions (<c>InnerException == null</c>)
+/// because type-only checks cannot prove that an arbitrary <see cref="PersistenceException"/> or nested
+/// exception chain is free of untrusted messages, SQL text, filesystem paths, or sensitive values.
+/// </remarks>
 public partial class ApplicationServiceException : InvalidOperationException
 {
     private static readonly FrozenDictionary<string, string> SafeMessageCatalog =
@@ -56,8 +61,8 @@ public partial class ApplicationServiceException : InvalidOperationException
             ["BUSINESS_RULE_VIOLATION"] = "The requested operation violates an application business rule."
         }.ToFrozenDictionary(StringComparer.Ordinal);
 
-    protected ApplicationServiceException(string errorCode, string fixedTemplateMessage, Exception? innerException = null)
-        : base(fixedTemplateMessage, FilterSafeInnerException(innerException))
+    private protected ApplicationServiceException(string errorCode, string fixedTemplateMessage)
+        : base(fixedTemplateMessage, innerException: null)
     {
         ErrorCode = errorCode;
     }
@@ -67,10 +72,17 @@ public partial class ApplicationServiceException : InvalidOperationException
     public static bool IsKnownErrorCode(string? errorCode) =>
         errorCode is not null && SafeMessageCatalog.ContainsKey(errorCode);
 
+    /// <summary>
+    /// Creates an <see cref="ApplicationServiceException"/> from the fixed static message catalog.
+    /// Any caller-supplied <paramref name="innerException"/> is unconditionally discarded so untrusted
+    /// messages or nested exception chains can never escape through <see cref="Exception.InnerException"/>
+    /// or <see cref="Exception.ToString()"/>.
+    /// </summary>
     public static ApplicationServiceException FromCode(string errorCode, Exception? innerException = null)
     {
+        _ = innerException;
         string template = ResolveTemplate(errorCode);
-        return new ApplicationServiceException(errorCode, template, innerException);
+        return new ApplicationServiceException(errorCode, template);
     }
 
     internal static string ResolveTemplate(string? errorCode)
@@ -131,11 +143,6 @@ public partial class ApplicationServiceException : InvalidOperationException
             paramName);
     }
 
-    private static Exception? FilterSafeInnerException(Exception? innerException) =>
-        innerException is PersistenceException or ApplicationServiceException
-            ? innerException
-            : null;
-
     [GeneratedRegex("^[A-Z0-9_]{1,64}$", RegexOptions.CultureInvariant)]
     private static partial Regex UppercaseCodeRegex();
 
@@ -162,7 +169,7 @@ public partial class ApplicationServiceException : InvalidOperationException
 public sealed class ApplicationValidationException : ApplicationServiceException
 {
     private ApplicationValidationException(string errorCode, string templateMessage, string? fieldName)
-        : base(errorCode, templateMessage, innerException: null)
+        : base(errorCode, templateMessage)
     {
         FieldName = fieldName;
     }
@@ -185,23 +192,28 @@ public sealed class BusinessRuleViolationException : ApplicationServiceException
     private BusinessRuleViolationException(
         string errorCode,
         string templateMessage,
-        string? ruleCode,
-        Exception? innerException)
-        : base(errorCode, templateMessage, innerException)
+        string? ruleCode)
+        : base(errorCode, templateMessage)
     {
         RuleCode = ruleCode;
     }
 
     public string? RuleCode { get; }
 
+    /// <summary>
+    /// Creates a <see cref="BusinessRuleViolationException"/> from the fixed static message catalog.
+    /// Any caller-supplied <paramref name="innerException"/> is unconditionally discarded to prevent
+    /// untrusted messages or nested exception chains from escaping.
+    /// </summary>
     public static BusinessRuleViolationException Create(
         string errorCode,
         string? ruleCode = null,
         Exception? innerException = null)
     {
+        _ = innerException;
         string template = ResolveTemplate(errorCode);
         string? validatedRule = ValidateOptionalIdentifier(ruleCode, nameof(ruleCode), uppercaseCodeOnly: true);
-        return new BusinessRuleViolationException(errorCode, template, validatedRule, innerException);
+        return new BusinessRuleViolationException(errorCode, template, validatedRule);
     }
 }
 
@@ -211,7 +223,7 @@ public sealed class BusinessRuleViolationException : ApplicationServiceException
 public sealed class EntityNotFoundException : ApplicationServiceException
 {
     private EntityNotFoundException(string entityType, string? entityKey)
-        : base("ENTITY_NOT_FOUND", ResolveTemplate("ENTITY_NOT_FOUND"), innerException: null)
+        : base("ENTITY_NOT_FOUND", ResolveTemplate("ENTITY_NOT_FOUND"))
     {
         EntityType = entityType;
         EntityKey = entityKey;
@@ -235,7 +247,7 @@ public sealed class EntityNotFoundException : ApplicationServiceException
 public sealed class FinancialYearLockedException : ApplicationServiceException
 {
     private FinancialYearLockedException(long financialYearId)
-        : base("FY_LOCKED", ResolveTemplate("FY_LOCKED"), innerException: null)
+        : base("FY_LOCKED", ResolveTemplate("FY_LOCKED"))
     {
         FinancialYearId = financialYearId;
     }

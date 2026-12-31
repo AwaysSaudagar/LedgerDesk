@@ -30,7 +30,7 @@ public sealed class CompanySettingsServiceTests
     private const string CompanyIdB = "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed";
     private static readonly DateTimeOffset FixedUtcTime = new(2026, 6, 15, 10, 30, 0, TimeSpan.Zero);
 
-    #region Group A — ApplicationExceptions & Sanitization (P101A_A01..A10)
+    #region Group A — ApplicationExceptions & Sanitization (P101A_A01..A13)
 
     [Fact]
     public void P101A_A01_FromCode_ReturnsFixedCatalogMessage_WithMatchingErrorCodeAndEmptyData()
@@ -113,16 +113,32 @@ public sealed class CompanySettingsServiceTests
     }
 
     [Fact]
-    public void P101A_A07_UnsafeInnerExceptionIsFilteredOut_WhileSafePersistenceOrAppInnerIsAllowed()
+    public void P101A_A07_PublicFactories_DiscardAllCallerSuppliedInnerExceptions_IncludingPersistenceAndAppTypes()
     {
         IOException rawIo = new(@"C:\SecretPath\company.db");
-        ApplicationServiceException stripped = ApplicationServiceException.FromCode("SETTINGS_OPERATION_FAILED", rawIo);
-        Assert.Null(stripped.InnerException);
-        Assert.DoesNotContain("SecretPath", stripped.ToString(), StringComparison.Ordinal);
+        SqliteException rawSqlite = new("SQLite Error 1: 'SECRET_SQL_A07'", 1, 1);
+        AggregateException rawAggregate = new(new InvalidOperationException("SECRET_AGG_A07"));
+        PersistenceException persistence = new("Safe persistence message.", DatabaseKind.Company, "TestOp", 5, 5, isTransient: true);
+        ApplicationServiceException existingApp = ApplicationServiceException.FromCode("SETTINGS_STORAGE_IO_FAILED");
 
-        PersistenceException safePersistence = new("Safe persistence message.", DatabaseKind.Company, "TestOp", 5, 5, isTransient: true);
-        ApplicationServiceException kept = ApplicationServiceException.FromCode("SETTINGS_OPERATION_FAILED", safePersistence);
-        Assert.Same(safePersistence, kept.InnerException);
+        Exception[] callerInners = [rawIo, rawSqlite, rawAggregate, persistence, existingApp];
+
+        foreach (Exception inner in callerInners)
+        {
+            ApplicationServiceException fromCode = ApplicationServiceException.FromCode("SETTINGS_OPERATION_FAILED", inner);
+            Assert.Equal("SETTINGS_OPERATION_FAILED", fromCode.ErrorCode);
+            Assert.Null(fromCode.InnerException);
+            Assert.Empty(fromCode.Data);
+
+            BusinessRuleViolationException businessRule = BusinessRuleViolationException.Create("BUSINESS_RULE_VIOLATION", "RULE_A07", inner);
+            Assert.Equal("BUSINESS_RULE_VIOLATION", businessRule.ErrorCode);
+            Assert.Equal("RULE_A07", businessRule.RuleCode);
+            Assert.Null(businessRule.InnerException);
+            Assert.Empty(businessRule.Data);
+        }
+
+        ApplicationServiceException strippedIo = ApplicationServiceException.FromCode("SETTINGS_OPERATION_FAILED", rawIo);
+        Assert.DoesNotContain("SecretPath", strippedIo.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -179,6 +195,140 @@ public sealed class CompanySettingsServiceTests
         Assert.DoesNotContain(secretSql, rendered, StringComparison.Ordinal);
         Assert.DoesNotContain(secretPath, rendered, StringComparison.Ordinal);
         Assert.DoesNotContain("TOP_SECRET", rendered, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void P101A_A11_PublicFactories_PersistenceExceptionWithUntrustedMessageAndUnsafeNestedInner_CannotEscape()
+    {
+        const string untrustedPersistenceMessage = "UNTRUSTED_PERSISTENCE_SQL_SELECT_PAN_ABCDE1234F";
+        const string nestedSecretPath = @"C:\SecretTenant\Nested\company.db";
+        const string nestedSecretToken = "NESTED_PROVIDER_SECRET_TOKEN_999";
+
+        IOException nestedUnsafeInner = new($"Failed I/O at {nestedSecretPath} ({nestedSecretToken})");
+        PersistenceBusyException untrustedPersistence = new(
+            untrustedPersistenceMessage,
+            DatabaseKind.Company,
+            "UnsafeOp",
+            5,
+            5,
+            nestedUnsafeInner);
+
+        ApplicationServiceException fromCode = ApplicationServiceException.FromCode("SETTINGS_OPERATION_FAILED", untrustedPersistence);
+        Assert.Equal("SETTINGS_OPERATION_FAILED", fromCode.ErrorCode);
+        Assert.Null(fromCode.InnerException);
+        Assert.Empty(fromCode.Data);
+        AssertNoSentinels(fromCode.Message, [untrustedPersistenceMessage, nestedSecretPath, nestedSecretToken]);
+        AssertNoSentinels(fromCode.ToString(), [untrustedPersistenceMessage, nestedSecretPath, nestedSecretToken]);
+
+        BusinessRuleViolationException businessRule = BusinessRuleViolationException.Create(
+            "BUSINESS_RULE_VIOLATION",
+            "RULE_NO_PERSISTENCE_LEAK",
+            untrustedPersistence);
+        Assert.Equal("BUSINESS_RULE_VIOLATION", businessRule.ErrorCode);
+        Assert.Equal("RULE_NO_PERSISTENCE_LEAK", businessRule.RuleCode);
+        Assert.Null(businessRule.InnerException);
+        Assert.Empty(businessRule.Data);
+        AssertNoSentinels(businessRule.Message, [untrustedPersistenceMessage, nestedSecretPath, nestedSecretToken]);
+        AssertNoSentinels(businessRule.ToString(), [untrustedPersistenceMessage, nestedSecretPath, nestedSecretToken]);
+    }
+
+    [Fact]
+    public void P101A_A12_PublicFactories_NestedApplicationServiceExceptionChainWithUntrustedInner_CannotEscape_AndExternalSubclassingClosed()
+    {
+        const string untrustedSql = "SELECT secret_value FROM company_settings WHERE key='smtp.api_key'";
+        const string untrustedPath = @"C:\SecretTenant\Chain\registry.db";
+
+        PersistenceCorruptionException deepPersistence = new(
+            untrustedSql,
+            DatabaseKind.Registry,
+            "ChainOp",
+            11,
+            11,
+            new IOException(untrustedPath));
+
+        ApplicationServiceException innerApp = ApplicationServiceException.FromCode("SETTINGS_STORAGE_IO_FAILED", deepPersistence);
+        ApplicationServiceException outerApp = ApplicationServiceException.FromCode("SETTINGS_OPERATION_FAILED", innerApp);
+        BusinessRuleViolationException outerRule = BusinessRuleViolationException.Create("BUSINESS_RULE_VIOLATION", "RULE_CHAIN", outerApp);
+
+        Assert.Null(innerApp.InnerException);
+        Assert.Null(outerApp.InnerException);
+        Assert.Null(outerRule.InnerException);
+
+        foreach (ApplicationServiceException ex in new[] { innerApp, outerApp, outerRule })
+        {
+            AssertNoSentinels(ex.Message, [untrustedSql, untrustedPath]);
+            AssertNoSentinels(ex.ToString(), [untrustedSql, untrustedPath]);
+        }
+
+        // Reflection check: ApplicationServiceException hierarchy exposes zero public or externally derivable protected constructors.
+        Type[] exceptionTypes =
+        [
+            typeof(ApplicationServiceException),
+            typeof(ApplicationValidationException),
+            typeof(BusinessRuleViolationException),
+            typeof(EntityNotFoundException),
+            typeof(FinancialYearLockedException)
+        ];
+
+        foreach (Type type in exceptionTypes)
+        {
+            ConstructorInfo[] allCtors = type.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            foreach (ConstructorInfo ctor in allCtors)
+            {
+                Assert.False(ctor.IsPublic, $"{type.Name} must not expose public constructors.");
+                Assert.False(ctor.IsFamily, $"{type.Name} must not expose externally derivable protected constructors.");
+                Assert.False(ctor.IsFamilyOrAssembly, $"{type.Name} must not expose protected internal constructors.");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task P101A_A13_CompanySettingsService_PreservesSafeBehaviorWhenNestedOrDataTaintedApplicationExceptionsAreThrown()
+    {
+        const string secretSql = "SELECT secret_col FROM company_settings WHERE token='SECRET_A13'";
+        const string secretPath = @"C:\SecretTenant\A13\company.db";
+        const string secretDataVal = "SECRET_EXCEPTION_DATA_PAYLOAD_A13";
+        string[] sentinels = [secretSql, secretPath, secretDataVal, "smtp.secret_a13", "VAL_A13"];
+
+        // 1. BusinessRuleViolationException constructed with untrusted PersistenceException + nested IOException
+        PersistenceBusyException untrustedInner = new(secretSql, DatabaseKind.Company, "Op", 5, 5, new IOException(secretPath));
+        BusinessRuleViolationException ruleWithUntrustedInner = BusinessRuleViolationException.Create("BUSINESS_RULE_VIOLATION", "RULE_A13", untrustedInner);
+        ruleWithUntrustedInner.Data["leaked"] = secretDataVal;
+
+        (CompanySettingsService svc1, IUnitOfWork uow1, CapturingLogger<CompanySettingsService> log1) = CreateMockedMutationService(
+            onSettingsUpsert: _ => throw ruleWithUntrustedInner);
+
+        BusinessRuleViolationException thrown1 = await Assert.ThrowsAsync<BusinessRuleViolationException>(() =>
+            svc1.UpsertAsync(new UpsertCompanySettingRequest(CompanyIdA, "smtp.secret_a13", "VAL_A13", CompanySettingValueType.String)));
+
+        Assert.Equal("BUSINESS_RULE_VIOLATION", thrown1.ErrorCode);
+        Assert.Equal("RULE_A13", thrown1.RuleCode);
+        Assert.Null(thrown1.InnerException);
+        Assert.Empty(thrown1.Data);
+        AssertNoSentinels(thrown1.Message, sentinels);
+        AssertNoSentinels(thrown1.ToString(), sentinels);
+        await uow1.Received(1).RollbackAsync(CancellationToken.None);
+        await uow1.Received(1).DisposeAsync();
+        AssertLogsClean(log1, sentinels);
+
+        // 2. Base ApplicationServiceException constructed with untrusted inner + tainted Data
+        ApplicationServiceException appWithUntrustedInner = ApplicationServiceException.FromCode("SETTINGS_STORAGE_IO_FAILED", untrustedInner);
+        appWithUntrustedInner.Data["leaked"] = secretDataVal;
+
+        (CompanySettingsService svc2, IUnitOfWork uow2, CapturingLogger<CompanySettingsService> log2) = CreateMockedMutationService(
+            onSettingsUpsert: _ => throw appWithUntrustedInner);
+
+        ApplicationServiceException thrown2 = await Assert.ThrowsAsync<ApplicationServiceException>(() =>
+            svc2.UpsertAsync(new UpsertCompanySettingRequest(CompanyIdA, "smtp.secret_a13", "VAL_A13", CompanySettingValueType.String)));
+
+        Assert.Equal("SETTINGS_STORAGE_IO_FAILED", thrown2.ErrorCode);
+        Assert.Null(thrown2.InnerException);
+        Assert.Empty(thrown2.Data);
+        AssertNoSentinels(thrown2.Message, sentinels);
+        AssertNoSentinels(thrown2.ToString(), sentinels);
+        await uow2.Received(1).RollbackAsync(CancellationToken.None);
+        await uow2.Received(1).DisposeAsync();
+        AssertLogsClean(log2, sentinels);
     }
 
     #endregion
