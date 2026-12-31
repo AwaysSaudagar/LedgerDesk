@@ -98,6 +98,36 @@ public sealed class FinancialYearRepository : IFinancialYearRepository
         WHERE financial_year_id = @FinancialYearId;
         """;
 
+    private const string SelectActivitySummarySql = """
+        WITH activity_dates(activity_date) AS (
+            SELECT voucher_date FROM vouchers WHERE financial_year_id = @FinancialYearId
+            UNION ALL
+            SELECT payment_date FROM payments WHERE financial_year_id = @FinancialYearId
+            UNION ALL
+            SELECT transfer_date FROM bank_transfers WHERE financial_year_id = @FinancialYearId
+            UNION ALL
+            SELECT adjustment_date FROM stock_adjustments WHERE financial_year_id = @FinancialYearId
+            UNION ALL
+            SELECT movement_date FROM stock_movements WHERE financial_year_id = @FinancialYearId
+            UNION ALL
+            SELECT entry_date FROM journal_entries WHERE financial_year_id = @FinancialYearId
+            UNION ALL
+            SELECT withholding_recognition_date FROM withholding_events WHERE financial_year_id = @FinancialYearId
+        )
+        SELECT
+            (SELECT MIN(activity_date) FROM activity_dates) AS EarliestActivityDate,
+            (SELECT MAX(activity_date) FROM activity_dates) AS LatestActivityDate,
+            (SELECT COUNT(*) FROM vouchers           WHERE financial_year_id = @FinancialYearId AND status IN ('Draft', 'Validated')) AS UnpostedVoucherCount,
+            (SELECT COUNT(*) FROM payments           WHERE financial_year_id = @FinancialYearId AND status IN ('Draft', 'Validated')) AS UnpostedPaymentCount,
+            (SELECT COUNT(*) FROM bank_transfers     WHERE financial_year_id = @FinancialYearId AND status IN ('Draft', 'Validated')) AS UnpostedBankTransferCount,
+            (SELECT COUNT(*) FROM stock_adjustments  WHERE financial_year_id = @FinancialYearId AND status IN ('Draft', 'Validated')) AS UnpostedStockAdjustmentCount,
+            (SELECT COUNT(*) FROM journal_entries    WHERE financial_year_id = @FinancialYearId AND status = 'Draft')                 AS DraftJournalEntryCount,
+            (SELECT COUNT(*) FROM withholding_events WHERE financial_year_id = @FinancialYearId AND status = 'Draft')                 AS DraftWithholdingEventCount
+        FROM financial_years fy
+        WHERE fy.financial_year_id = @FinancialYearId
+        LIMIT 1;
+        """;
+
     private readonly SqliteUnitOfWorkFactory _unitOfWorkFactory;
 
     public FinancialYearRepository(SqliteUnitOfWorkFactory unitOfWorkFactory)
@@ -423,6 +453,42 @@ public sealed class FinancialYearRepository : IFinancialYearRepository
                 ctx.Transaction,
                 SelectAllSql,
                 parameters: null,
+                ct),
+            cancellationToken);
+    }
+
+    public Task<FinancialYearActivitySummaryRecord?> GetActivitySummaryAsync(
+        string companyId,
+        long financialYearId,
+        CancellationToken cancellationToken = default)
+    {
+        return DapperRepositoryHelper.ExecuteReadOnlyAsync(
+            _unitOfWorkFactory,
+            companyId,
+            "FinancialYear.GetActivitySummary",
+            (conn, ct) => DapperRepositoryHelper.QuerySingleOrDefaultAsync<FinancialYearActivitySummaryRecord>(
+                conn,
+                transaction: null,
+                SelectActivitySummarySql,
+                new { FinancialYearId = financialYearId },
+                ct),
+            cancellationToken);
+    }
+
+    public Task<FinancialYearActivitySummaryRecord?> GetActivitySummaryAsync(
+        IUnitOfWork unitOfWork,
+        long financialYearId,
+        CancellationToken cancellationToken = default)
+    {
+        return DapperRepositoryHelper.ExecuteWithUnitOfWorkAsync(
+            unitOfWork,
+            "FinancialYear.GetActivitySummary",
+            requireActiveTransaction: false,
+            (ctx, ct) => DapperRepositoryHelper.QuerySingleOrDefaultAsync<FinancialYearActivitySummaryRecord>(
+                ctx.Connection,
+                ctx.Transaction,
+                SelectActivitySummarySql,
+                new { FinancialYearId = financialYearId },
                 ct),
             cancellationToken);
     }

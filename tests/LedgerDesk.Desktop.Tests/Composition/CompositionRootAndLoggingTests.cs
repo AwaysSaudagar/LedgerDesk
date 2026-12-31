@@ -8,6 +8,7 @@ using LedgerDesk.DataAccess.TypeHandlers;
 using LedgerDesk.Desktop.Composition;
 using LedgerDesk.Desktop.Startup;
 using LedgerDesk.Desktop.ViewModels;
+using LedgerDesk.Domain.Accounting;
 using LedgerDesk.Persistence.Configuration;
 using LedgerDesk.Persistence.Connections;
 using LedgerDesk.Persistence.Transactions;
@@ -274,6 +275,219 @@ public sealed class CompositionRootAndLoggingTests
                 Directory.Delete(tempWorkspace, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public async Task T_P101B_01_CompositionRoot_ResolvesFinancialYearServiceAndExclusivelyBindsFailClosedPrivilegePolicy()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101b_di1_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            await using (ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                }))
+            {
+                // DEC-P95-05 remains enforced: direct IUnitOfWork is never registered.
+                Assert.Null(provider.GetService<IUnitOfWork>());
+
+                // DEC-P101B-01 Option A: IFinancialYearPrivilegePolicy binds exclusively to FailClosedFinancialYearPrivilegePolicy.
+                IFinancialYearPrivilegePolicy[] allPolicies = provider.GetServices<IFinancialYearPrivilegePolicy>().ToArray();
+                IFinancialYearPrivilegePolicy singlePolicy = Assert.Single(allPolicies);
+                Assert.IsType<FailClosedFinancialYearPrivilegePolicy>(singlePolicy);
+                Assert.Same(singlePolicy, provider.GetRequiredService<IFinancialYearPrivilegePolicy>());
+
+                // IFinancialYearService is transient and binds to FinancialYearService.
+                IFinancialYearService fySvc1 = provider.GetRequiredService<IFinancialYearService>();
+                IFinancialYearService fySvc2 = provider.GetRequiredService<IFinancialYearService>();
+                Assert.IsType<FinancialYearService>(fySvc1);
+                Assert.IsType<FinancialYearService>(fySvc2);
+                Assert.NotSame(fySvc1, fySvc2);
+            }
+
+            // Synchronous disposal compatibility for WPF OnExit.
+            using ServiceProvider syncProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+            Assert.IsType<FailClosedFinancialYearPrivilegePolicy>(syncProvider.GetRequiredService<IFinancialYearPrivilegePolicy>());
+            Assert.IsType<FinancialYearService>(syncProvider.GetRequiredService<IFinancialYearService>());
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void T_P101B_02_CompositionRoot_VerifySmokeTestComposition_ValidatesFinancialYearRegistrationsAndFailClosedPolicy()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101b_di2_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            using ServiceProvider validProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+
+            LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(validProvider);
+
+            // Missing IFinancialYearService must fail smoke verification.
+            ServiceCollection missingService = new();
+            missingService.AddLedgerDeskDesktop(options, serilogLogger);
+            ServiceDescriptor? fySvcDescriptor = missingService.FirstOrDefault(
+                static d => d.ServiceType == typeof(IFinancialYearService));
+            Assert.NotNull(fySvcDescriptor);
+            missingService.Remove(fySvcDescriptor);
+
+            using ServiceProvider missingServiceProvider = missingService.BuildServiceProvider();
+            Assert.Throws<InvalidOperationException>(
+                () => LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(missingServiceProvider));
+
+            // Replacing FailClosedFinancialYearPrivilegePolicy with a permissive test double must fail smoke verification.
+            ServiceCollection overriddenPolicy = new();
+            overriddenPolicy.AddLedgerDeskDesktop(options, serilogLogger);
+            ServiceDescriptor? policyDescriptor = overriddenPolicy.FirstOrDefault(
+                static d => d.ServiceType == typeof(IFinancialYearPrivilegePolicy));
+            Assert.NotNull(policyDescriptor);
+            overriddenPolicy.Remove(policyDescriptor);
+            overriddenPolicy.AddSingleton<IFinancialYearPrivilegePolicy, TestOnlyPermissivePrivilegePolicy>();
+
+            using ServiceProvider overriddenProvider = overriddenPolicy.BuildServiceProvider();
+            Assert.Throws<InvalidOperationException>(
+                () => LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(overriddenProvider));
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T_P101B_03_ProductionDesktopDi_ReopenAsync_FailsClosedWithZeroDatabaseOrAuditWrites()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101b_di3_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+        const string companyId = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            await using ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+
+            ISchemaMigrationRunner migrationRunner = provider.GetRequiredService<ISchemaMigrationRunner>();
+            await migrationRunner.MigrateRegistryAsync();
+            await migrationRunner.MigrateCompanyAsync(companyId);
+
+            IFinancialYearService fyService = provider.GetRequiredService<IFinancialYearService>();
+            IAuditLogRepository auditRepository = provider.GetRequiredService<IAuditLogRepository>();
+
+            FinancialYearMutationResult created = await fyService.CreateAsync(
+                new CreateFinancialYearRequest(
+                    companyId,
+                    "FY 2025-26",
+                    new DateOnly(2025, 4, 1),
+                    new DateOnly(2026, 3, 31),
+                    SetAsDefault: true,
+                    Reason: "Initial setup",
+                    OperatorId: "owner-local"));
+
+            FinancialYearMutationResult locked = await fyService.LockAsync(
+                new LockFinancialYearRequest(
+                    companyId,
+                    created.FinancialYear.FinancialYearId,
+                    Reason: "Annual close complete",
+                    OperatorId: "owner-local"));
+
+            Assert.Equal(FinancialYearStatus.Locked, locked.FinancialYear.Status);
+            Assert.NotNull(locked.FinancialYear.LockDate);
+
+            IReadOnlyList<AuditLogRecord> auditBefore = await auditRepository.GetByEntityAsync(
+                companyId,
+                "FinancialYear",
+                created.FinancialYear.FinancialYearId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Assert.Equal(2, auditBefore.Count);
+
+            // DEC-P101B-01 Option A: Production Desktop DI MUST fail closed on ReopenAsync.
+            BusinessRuleViolationException ex = await Assert.ThrowsAsync<BusinessRuleViolationException>(
+                () => fyService.ReopenAsync(
+                    new ReopenFinancialYearRequest(
+                        companyId,
+                        created.FinancialYear.FinancialYearId,
+                        Reason: "Attempting unauthenticated production reopen",
+                        OperatorId: "owner-local")));
+
+            Assert.Equal("FY_REOPEN_AUTHORIZATION_UNAVAILABLE", ex.ErrorCode);
+            Assert.Equal("FY_REOPEN_UNAUTHORIZED", ex.RuleCode);
+            Assert.Null(ex.InnerException);
+            Assert.Empty(ex.Data);
+
+            // Prove zero database mutation and zero audit writes occurred.
+            FinancialYearRecord? after = await fyService.GetByIdAsync(companyId, created.FinancialYear.FinancialYearId);
+            Assert.NotNull(after);
+            Assert.Equal(FinancialYearStatus.Locked, after.Status);
+            Assert.Equal(locked.FinancialYear.LockDate, after.LockDate);
+            Assert.Equal(locked.FinancialYear.UpdatedAtUtc, after.UpdatedAtUtc);
+
+            IReadOnlyList<AuditLogRecord> auditAfter = await auditRepository.GetByEntityAsync(
+                companyId,
+                "FinancialYear",
+                created.FinancialYear.FinancialYearId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Assert.Equal(auditBefore.Count, auditAfter.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    private sealed class TestOnlyPermissivePrivilegePolicy : IFinancialYearPrivilegePolicy
+    {
+        public Task<FinancialYearPrivilegeDecision> AuthorizeReopenAsync(
+            string companyId,
+            long financialYearId,
+            string operatorId,
+            string reason,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(FinancialYearPrivilegeDecision.Authorized(
+                authenticationVerified: true,
+                identitySource: "TestOnlyPolicy"));
     }
 }
 

@@ -58,7 +58,30 @@ public partial class ApplicationServiceException : InvalidOperationException
 
             ["ENTITY_NOT_FOUND"] = "The requested entity was not found.",
             ["FY_LOCKED"] = "The target financial year is locked and cannot be modified.",
-            ["BUSINESS_RULE_VIOLATION"] = "The requested operation violates an application business rule."
+            ["BUSINESS_RULE_VIOLATION"] = "The requested operation violates an application business rule.",
+
+            ["FY_OPERATION_FAILED"] = "The financial year operation failed.",
+            ["FY_STORAGE_IO_FAILED"] = "The financial year operation failed due to a storage I/O error.",
+            ["FY_TRANSACTION_OUTCOME_UNKNOWN"] = "The financial year transaction outcome could not be confirmed. Do not automatically retry; verify current state before taking further action.",
+            ["FY_COMMITTED_WORKSPACE_LOCK_RELEASE_FAILED"] = "The financial year change was committed, but releasing the workspace lock failed. Do not retry the mutation; workspace recovery may be required.",
+            ["FY_COMMITTED_DISPOSAL_FAILED"] = "The financial year change was committed, but releasing database resources failed. Do not retry the mutation.",
+            ["FY_WORKSPACE_LOCK_RELEASE_FAILED"] = "Releasing the workspace lock failed after the financial year operation.",
+            ["FY_REQUEST_REQUIRED"] = "A financial year request is required.",
+            ["FY_ID_INVALID"] = "The financial year identifier must be a positive integer.",
+            ["FY_LABEL_REQUIRED"] = "A financial year label is required.",
+            ["FY_LABEL_TOO_LONG"] = "The financial year label exceeds the maximum permitted length of 64 characters.",
+            ["FY_LABEL_INVALID"] = "The financial year label contains invalid or prohibited control characters.",
+            ["FY_DATE_RANGE_INVALID"] = "The financial year start date must be strictly earlier than the end date.",
+            ["FY_REASON_REQUIRED"] = "A non-empty reason is required for this financial year operation.",
+            ["FY_OPERATOR_ID_REQUIRED"] = "A non-empty operator identifier is required for this financial year operation.",
+            ["FY_LABEL_DUPLICATE"] = "A financial year with the specified label already exists.",
+            ["FY_OVERLAP"] = "The financial year date range overlaps an existing financial year.",
+            ["FY_DATE_RANGE_SHRINK_FORBIDDEN"] = "The financial year date range cannot be shrunk past existing persisted transactions or activity.",
+            ["FY_ALREADY_LOCKED"] = "The financial year is already locked.",
+            ["FY_ALREADY_OPEN"] = "The financial year is already open.",
+            ["FY_LOCK_UNPOSTED_DRAFTS_EXIST"] = "The financial year cannot be locked while unposted draft or validated documents exist.",
+            ["FY_REOPEN_AUTHORIZATION_UNAVAILABLE"] = "Privileged financial year reopening is unavailable because verified operator authorization is not configured.",
+            ["FY_LOCK_DATE_IN_FUTURE"] = "The operational financial year lock date cannot be in the future."
         }.ToFrozenDictionary(StringComparer.Ordinal);
 
     private protected ApplicationServiceException(string errorCode, string fixedTemplateMessage)

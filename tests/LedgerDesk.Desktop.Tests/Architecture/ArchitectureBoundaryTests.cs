@@ -1,10 +1,15 @@
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Xml.Linq;
 using LedgerDesk.Application;
+using LedgerDesk.Application.Abstractions.Repositories;
+using LedgerDesk.Application.Services;
 using LedgerDesk.Calculations;
 using LedgerDesk.DataAccess;
+using LedgerDesk.DataAccess.Repositories;
 using LedgerDesk.Desktop;
+using LedgerDesk.Desktop.Composition;
 using LedgerDesk.Domain;
 using LedgerDesk.Persistence;
 using LedgerDesk.Reporting;
@@ -187,6 +192,141 @@ public sealed class ArchitectureBoundaryTests
         ];
 
         AssertNoAssemblyReferences(ReportingAssembly, forbidden, "ARCH-TEST-06");
+    }
+
+    /// <summary>
+    /// Enforces <c>DEC-P101B-07</c> Option A across ALL seven production assemblies with zero namespace filtering
+    /// and an exact <see cref="Type"/>-identity allowlist.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>Detection scope:</b> Scans every type returned by <see cref="Assembly.GetTypes()"/> across
+    /// <c>LedgerDesk.Domain</c>, <c>LedgerDesk.Calculations</c>, <c>LedgerDesk.Application</c>,
+    /// <c>LedgerDesk.Persistence</c>, <c>LedgerDesk.DataAccess</c>, <c>LedgerDesk.Reporting</c>, and
+    /// <c>LedgerDesk.Desktop</c> for static metadata references to <see cref="IFinancialYearRepository"/> or
+    /// <see cref="FinancialYearRepository"/> across base types, implemented interfaces, fields, properties,
+    /// events, constructors (parameters and declared locals), methods (return types, parameters, generic
+    /// constraints, and declared locals), type generic constraints, generic arguments, and element types.
+    /// </para>
+    /// <para>
+    /// <b>Honest boundaries &amp; limitations:</b> This reflection guard prevents accidental compile-time /
+    /// static-type dependency bypasses across the entire production codebase. Ordinary reflection metadata
+    /// inspection does <b>not</b> disassemble arbitrary method-body IL opcodes (such as bare <c>ldtoken</c> or
+    /// generic method call instructions without locals), nor does it prevent raw SQL (<c>SqliteCommand</c>)
+    /// against <c>company.db</c>, dynamic runtime reflection or string-based DI resolution
+    /// (<c>IServiceProvider.GetService(Type.GetType(...))</c>), or misuse inside an allowlisted type itself.
+    /// </para>
+    /// </remarks>
+    [Fact]
+    public void ARCH_TEST_07_AllProductionAssemblies_RestrictFinancialYearRepositoryDependenciesToExactAllowlist()
+    {
+        Assembly[] allProductionAssemblies =
+        [
+            DomainAssembly,
+            CalculationsAssembly,
+            ApplicationAssembly,
+            PersistenceAssembly,
+            DataAccessAssembly,
+            ReportingAssembly,
+            DesktopAssembly
+        ];
+
+        // Exact top-level Type identity allowlist for P10.1b ONLY (DEC-P101B-07 Option A).
+        // Zero namespace exemptions; future services (such as P10.1d CompanyProvisioningService)
+        // are deliberately NOT pre-authorized.
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(IFinancialYearRepository),
+            typeof(FinancialYearRepository),
+            typeof(ServiceCollectionExtensions),
+            typeof(FinancialYearService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(IFinancialYearRepository),
+            typeof(FinancialYearRepository)
+        ];
+
+        List<string> violations = [];
+        int totalTypesScanned = 0;
+
+        foreach (Assembly assembly in allProductionAssemblies)
+        {
+            Type[] assemblyTypes = assembly.GetTypes();
+            Assert.NotEmpty(assemblyTypes);
+
+            foreach (Type type in assemblyTypes)
+            {
+                totalTypesScanned++;
+                if (IsTypeAllowedToReferenceFinancialYearRepository(type, exactAllowedTopLevelTypes))
+                {
+                    continue;
+                }
+
+                InspectTypeForExactTargetDependencies(type, guardedTargetTypes, violations);
+            }
+        }
+
+        Assert.True(totalTypesScanned > 0);
+        Assert.True(
+            violations.Count == 0,
+            $"ARCH-TEST-07 (DEC-P101B-07 Option A) violation(s) — unauthorized production dependency on IFinancialYearRepository/FinancialYearRepository:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [Fact]
+    public void ARCH_TEST_07_StaticDependencyScanner_DetectsSyntheticViolationsAcrossInspectedMetadataShapes()
+    {
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(IFinancialYearRepository),
+            typeof(FinancialYearRepository),
+            typeof(ServiceCollectionExtensions),
+            typeof(FinancialYearService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(IFinancialYearRepository),
+            typeof(FinancialYearRepository)
+        ];
+
+        Type[] violatingSyntheticTypes =
+        [
+            typeof(SyntheticCtorParamViolation),
+            typeof(SyntheticFieldViolation),
+            typeof(SyntheticPropertyViolation),
+            typeof(SyntheticMethodParamViolation),
+            typeof(SyntheticReturnTypeViolation),
+            typeof(SyntheticGenericWrapperViolation),
+            typeof(SyntheticConcreteRepositoryViolation),
+            typeof(SyntheticInterfaceViolation),
+            typeof(SyntheticBaseTypeViolation),
+            typeof(SyntheticEventViolation)
+        ];
+
+        foreach (Type violatingType in violatingSyntheticTypes)
+        {
+            Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(violatingType, exactAllowedTopLevelTypes));
+            List<string> violations = [];
+            InspectTypeForExactTargetDependencies(violatingType, guardedTargetTypes, violations);
+            Assert.NotEmpty(violations);
+        }
+
+        // Verify a clean synthetic type passes with zero violations.
+        List<string> cleanViolations = [];
+        InspectTypeForExactTargetDependencies(typeof(SyntheticCleanType), guardedTargetTypes, cleanViolations);
+        Assert.Empty(cleanViolations);
+
+        // Verify compiler-generated nested types are allowed ONLY when outermost declaring type is allowlisted.
+        Type? fyServiceCompilerNested = typeof(FinancialYearService)
+            .GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(static t => t.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false));
+        Assert.NotNull(fyServiceCompilerNested);
+        Assert.True(IsTypeAllowedToReferenceFinancialYearRepository(fyServiceCompilerNested, exactAllowedTopLevelTypes));
+
+        // Non-compiler-generated nested type inside a non-allowlisted type is NOT exempt.
+        Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(typeof(SyntheticNonAllowedNested), exactAllowedTopLevelTypes));
     }
 
     [Fact]
@@ -399,6 +539,265 @@ public sealed class ArchitectureBoundaryTests
         }
 
         throw new InvalidOperationException("Unable to locate LedgerDesk.sln from test base directory.");
+    }
+
+    private static bool IsTypeAllowedToReferenceFinancialYearRepository(
+        Type candidate,
+        HashSet<Type> exactAllowedTopLevelTypes)
+    {
+        if (exactAllowedTopLevelTypes.Contains(candidate))
+        {
+            return true;
+        }
+
+        if (!candidate.IsNested || !candidate.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+        {
+            return false;
+        }
+
+        // Walk declaring types strictly: compiler-generated nested types (e.g., async state machines
+        // or lambda display classes) are permitted ONLY if their outermost declaring type is in the
+        // exact allowlist and every intermediate declaring type is either compiler-generated or allowlisted.
+        Type? current = candidate.DeclaringType;
+        while (current is not null)
+        {
+            if (current.DeclaringType is null)
+            {
+                return exactAllowedTopLevelTypes.Contains(current);
+            }
+
+            if (!exactAllowedTopLevelTypes.Contains(current)
+                && !current.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
+            {
+                return false;
+            }
+
+            current = current.DeclaringType;
+        }
+
+        return false;
+    }
+
+    private static void InspectTypeForExactTargetDependencies(
+        Type type,
+        HashSet<Type> targetTypes,
+        List<string> violations)
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+
+        CheckExactTargetTypeRef(type.BaseType, $"{type.FullName} (BaseType)", targetTypes, violations);
+        foreach (Type iface in type.GetInterfaces())
+        {
+            CheckExactTargetTypeRef(iface, $"{type.FullName} (Interface)", targetTypes, violations);
+        }
+
+        foreach (Type genericParam in type.GetGenericArguments())
+        {
+            foreach (Type constraint in genericParam.GetGenericParameterConstraints())
+            {
+                CheckExactTargetTypeRef(constraint, $"{type.FullName}<{genericParam.Name}> (GenericConstraint)", targetTypes, violations);
+            }
+        }
+
+        foreach (FieldInfo field in type.GetFields(flags))
+        {
+            CheckExactTargetTypeRef(field.FieldType, $"{type.FullName}.{field.Name} (Field)", targetTypes, violations);
+        }
+
+        foreach (PropertyInfo prop in type.GetProperties(flags))
+        {
+            CheckExactTargetTypeRef(prop.PropertyType, $"{type.FullName}.{prop.Name} (Property)", targetTypes, violations);
+        }
+
+        foreach (EventInfo evt in type.GetEvents(flags))
+        {
+            CheckExactTargetTypeRef(evt.EventHandlerType, $"{type.FullName}.{evt.Name} (Event)", targetTypes, violations);
+        }
+
+        foreach (ConstructorInfo ctor in type.GetConstructors(flags))
+        {
+            foreach (ParameterInfo param in ctor.GetParameters())
+            {
+                CheckExactTargetTypeRef(param.ParameterType, $"{type.FullName}.ctor({param.Name})", targetTypes, violations);
+            }
+
+            InspectMethodLocalsForExactTargets(ctor, $"{type.FullName}.ctor", targetTypes, violations);
+        }
+
+        foreach (MethodInfo method in type.GetMethods(flags))
+        {
+            CheckExactTargetTypeRef(method.ReturnType, $"{type.FullName}.{method.Name}() return", targetTypes, violations);
+            foreach (ParameterInfo param in method.GetParameters())
+            {
+                CheckExactTargetTypeRef(param.ParameterType, $"{type.FullName}.{method.Name}({param.Name})", targetTypes, violations);
+            }
+
+            if (method.IsGenericMethodDefinition)
+            {
+                foreach (Type genericParam in method.GetGenericArguments())
+                {
+                    foreach (Type constraint in genericParam.GetGenericParameterConstraints())
+                    {
+                        CheckExactTargetTypeRef(
+                            constraint,
+                            $"{type.FullName}.{method.Name}<{genericParam.Name}> (GenericConstraint)",
+                            targetTypes,
+                            violations);
+                    }
+                }
+            }
+
+            InspectMethodLocalsForExactTargets(method, $"{type.FullName}.{method.Name}", targetTypes, violations);
+        }
+    }
+
+    private static void InspectMethodLocalsForExactTargets(
+        MethodBase method,
+        string location,
+        HashSet<Type> targetTypes,
+        List<string> violations)
+    {
+        MethodBody? body;
+        try
+        {
+            body = method.GetMethodBody();
+        }
+        catch (InvalidOperationException)
+        {
+            return;
+        }
+
+        if (body is null)
+        {
+            return;
+        }
+
+        foreach (LocalVariableInfo local in body.LocalVariables)
+        {
+            CheckExactTargetTypeRef(local.LocalType, $"{location} [local #{local.LocalIndex}]", targetTypes, violations);
+        }
+    }
+
+    private static void CheckExactTargetTypeRef(
+        Type? candidate,
+        string location,
+        HashSet<Type> targetTypes,
+        List<string> violations)
+    {
+        if (candidate is null)
+        {
+            return;
+        }
+
+        if (targetTypes.Contains(candidate))
+        {
+            violations.Add($"{location} references restricted type {candidate.FullName}");
+        }
+
+        if (candidate.IsGenericType)
+        {
+            Type definition = candidate.GetGenericTypeDefinition();
+            if (targetTypes.Contains(definition))
+            {
+                violations.Add($"{location} references restricted generic definition {definition.FullName}");
+            }
+
+            foreach (Type arg in candidate.GetGenericArguments())
+            {
+                CheckExactTargetTypeRef(arg, $"{location}<{arg.Name}>", targetTypes, violations);
+            }
+        }
+
+        if (candidate.HasElementType)
+        {
+            CheckExactTargetTypeRef(candidate.GetElementType(), location, targetTypes, violations);
+        }
+    }
+
+    private sealed class SyntheticCtorParamViolation(IFinancialYearRepository repo)
+    {
+        public int Touch() => repo.GetHashCode();
+    }
+
+    private sealed class SyntheticFieldViolation(object? raw)
+    {
+        private readonly IFinancialYearRepository? _repo = raw as IFinancialYearRepository;
+        public bool HasRepo() => _repo is not null;
+    }
+
+    private sealed class SyntheticPropertyViolation
+    {
+        public IFinancialYearRepository? Repo { get; init; }
+    }
+
+    private sealed class SyntheticMethodParamViolation
+    {
+        public static int Inspect(IFinancialYearRepository repo) => repo.GetHashCode();
+    }
+
+    private sealed class SyntheticReturnTypeViolation
+    {
+        public static IFinancialYearRepository? Resolve() => null;
+    }
+
+    private sealed class SyntheticGenericWrapperViolation
+    {
+        public Lazy<IFinancialYearRepository>? Wrapper { get; init; }
+    }
+
+    private sealed class SyntheticConcreteRepositoryViolation(object? raw)
+    {
+        private readonly FinancialYearRepository? _concrete = raw as FinancialYearRepository;
+        public bool HasConcrete() => _concrete is not null;
+    }
+
+    private interface ISyntheticSubInterface : IFinancialYearRepository
+    {
+    }
+
+    private abstract class SyntheticInterfaceViolation : ISyntheticSubInterface
+    {
+        public abstract Task<long> CreateAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, FinancialYearRecord financialYear, CancellationToken cancellationToken = default);
+        public abstract Task<bool> UpdateMetadataAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, long financialYearId, string label, DateOnly startDate, DateOnly endDate, DateTimeOffset updatedAtUtc, CancellationToken cancellationToken = default);
+        public abstract Task<bool> SetStatusAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, long financialYearId, LedgerDesk.Domain.Accounting.FinancialYearStatus status, DateOnly? lockDate, DateTimeOffset updatedAtUtc, CancellationToken cancellationToken = default);
+        public abstract Task<bool> SetDefaultAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, long financialYearId, DateTimeOffset updatedAtUtc, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetByIdAsync(string companyId, long financialYearId, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetByIdAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, long financialYearId, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetByLabelAsync(string companyId, string label, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetByLabelAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, string label, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetDefaultAsync(string companyId, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetDefaultAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetByDateAsync(string companyId, DateOnly targetDate, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearRecord?> GetByDateAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, DateOnly targetDate, CancellationToken cancellationToken = default);
+        public abstract Task<IReadOnlyList<FinancialYearRecord>> ListAllAsync(string companyId, CancellationToken cancellationToken = default);
+        public abstract Task<IReadOnlyList<FinancialYearRecord>> ListAllAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearActivitySummaryRecord?> GetActivitySummaryAsync(string companyId, long financialYearId, CancellationToken cancellationToken = default);
+        public abstract Task<FinancialYearActivitySummaryRecord?> GetActivitySummaryAsync(LedgerDesk.Application.Abstractions.IUnitOfWork unitOfWork, long financialYearId, CancellationToken cancellationToken = default);
+    }
+
+    private abstract class SyntheticGenericBase<T>
+    {
+        public T? Value { get; init; }
+    }
+
+    private sealed class SyntheticBaseTypeViolation : SyntheticGenericBase<IFinancialYearRepository>
+    {
+    }
+
+    private sealed class SyntheticEventViolation
+    {
+        public event Action<IFinancialYearRepository>? RepositoryResolved;
+        public void Raise(IFinancialYearRepository repo) => RepositoryResolved?.Invoke(repo);
+    }
+
+    private sealed class SyntheticCleanType
+    {
+        public string Name { get; init; } = string.Empty;
+    }
+
+    private sealed class SyntheticNonAllowedNested
+    {
+        public string Value { get; init; } = string.Empty;
     }
 }
 

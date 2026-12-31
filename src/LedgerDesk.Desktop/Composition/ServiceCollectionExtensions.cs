@@ -140,10 +140,13 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWithholdingTaxRuleRepository, WithholdingTaxRuleRepository>();
         services.AddTransient<IApplicationHealthReportQuery, ApplicationHealthReportQuery>();
 
-        // Application services (P10.1a: TimeProvider, redaction policy, and audited company settings)
+        // Application services (P10.1a: TimeProvider, redaction policy, and audited company settings;
+        // P10.1b: fail-closed financial year privilege policy and audited financial year service)
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(CompanySettingRedactionPolicy.CreateDefault());
         services.AddTransient<ICompanySettingsService, CompanySettingsService>();
+        services.AddSingleton<IFinancialYearPrivilegePolicy, FailClosedFinancialYearPrivilegePolicy>();
+        services.AddTransient<IFinancialYearService, FinancialYearService>();
         services.AddTransient<IWorkspaceDiagnosticsService, WorkspaceDiagnosticsService>();
 
         // Reporting adapters (consume Application abstractions only — zero DataAccess ref)
@@ -200,6 +203,14 @@ public static class ServiceCollectionExtensions
         _ = serviceProvider.GetRequiredService<TimeProvider>();
         _ = serviceProvider.GetRequiredService<CompanySettingRedactionPolicy>();
         _ = serviceProvider.GetRequiredService<ICompanySettingsService>();
+        IFinancialYearPrivilegePolicy fyPrivilegePolicy = serviceProvider.GetRequiredService<IFinancialYearPrivilegePolicy>();
+        if (fyPrivilegePolicy is not FailClosedFinancialYearPrivilegePolicy)
+        {
+            throw new InvalidOperationException(
+                "Production Desktop DI must bind IFinancialYearPrivilegePolicy exclusively to FailClosedFinancialYearPrivilegePolicy (DEC-P101B-01 Option A).");
+        }
+
+        _ = serviceProvider.GetRequiredService<IFinancialYearService>();
         _ = serviceProvider.GetRequiredService<IWorkspaceDiagnosticsService>();
         _ = serviceProvider.GetRequiredService<IReportExportCoordinator>();
         _ = serviceProvider.GetRequiredService<DesktopStartupCoordinator>();
