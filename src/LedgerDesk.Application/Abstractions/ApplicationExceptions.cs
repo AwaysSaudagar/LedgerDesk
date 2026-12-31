@@ -1,0 +1,257 @@
+using System.Collections.Frozen;
+using System.Globalization;
+using System.Text.RegularExpressions;
+
+namespace LedgerDesk.Application.Abstractions;
+
+/// <summary>
+/// Base application-layer exception enforcing a fixed static error-code-to-message catalog
+/// with zero arbitrary caller-supplied public messages and strict inner-exception filtering.
+/// </summary>
+public partial class ApplicationServiceException : InvalidOperationException
+{
+    private static readonly FrozenDictionary<string, string> SafeMessageCatalog =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["SETTINGS_OPERATION_FAILED"] = "The company settings operation failed.",
+            ["SETTINGS_STORAGE_IO_FAILED"] = "The company settings operation failed due to a storage I/O error.",
+            ["SETTINGS_TRANSACTION_OUTCOME_UNKNOWN"] = "The company settings transaction outcome could not be confirmed. Do not automatically retry; verify current state before taking further action.",
+            ["SETTINGS_COMMITTED_WORKSPACE_LOCK_RELEASE_FAILED"] = "The company settings change was committed, but releasing the workspace lock failed. Do not retry the mutation; workspace recovery may be required.",
+            ["SETTINGS_COMMITTED_DISPOSAL_FAILED"] = "The company settings change was committed, but releasing database resources failed. Do not retry the mutation.",
+            ["SETTINGS_WORKSPACE_LOCK_RELEASE_FAILED"] = "Releasing the workspace lock failed after the company settings read operation.",
+
+            ["COMPANY_ID_INVALID"] = "The company identifier must be a valid canonical lowercase UUID v4.",
+            ["VALIDATION_SETTING_KEY_REQUIRED"] = "A setting key is required.",
+            ["SETTING_KEY_REQUIRED"] = "A setting key is required.",
+            ["VALIDATION_SETTING_KEY_TOO_LONG"] = "The setting key exceeds the maximum permitted length of 128 ASCII characters.",
+            ["SETTING_KEY_TOO_LONG"] = "The setting key exceeds the maximum permitted length of 128 ASCII characters.",
+            ["VALIDATION_SETTING_KEY_INVALID"] = "The setting key does not satisfy the required lowercase ASCII namespace format.",
+            ["SETTING_KEY_INVALID"] = "The setting key does not satisfy the required lowercase ASCII namespace format.",
+            ["VALIDATION_SETTING_KEY_UNSAFE_PATTERN"] = "The setting key contains a prohibited identifier or sensitive pattern.",
+            ["SETTING_KEY_UNSAFE_PATTERN"] = "The setting key contains a prohibited identifier or sensitive pattern.",
+            ["SETTING_VALUE_TYPE_INVALID"] = "The setting value type is not supported.",
+            ["SETTING_VALUE_INVALID"] = "The setting value is invalid.",
+            ["SETTING_VALUE_TOO_LARGE"] = "The setting value exceeds the maximum permitted size of 64 KiB.",
+            ["SETTING_VALUE_INVALID_UNICODE"] = "The setting value contains invalid Unicode characters.",
+            ["SETTING_VALUE_INVALID_INTEGER"] = "The setting value must be a valid base-10 64-bit signed integer.",
+            ["SETTING_VALUE_INVALID_BOOLEAN"] = "The setting value must be lowercase 'true' or 'false'.",
+            ["SETTING_VALUE_INVALID_JSON"] = "The setting value must be valid RFC 8259 JSON.",
+            ["AUDIT_METADATA_INVALID"] = "The supplied audit metadata does not satisfy length or character requirements.",
+
+            ["AUDIT_JSON_DUPLICATE_PROPERTY"] = "The JSON payload contains duplicate property names.",
+            ["AUDIT_JSON_INVALID_UNICODE"] = "The payload contains invalid Unicode surrogate characters.",
+            ["AUDIT_JSON_NUMERIC_OUT_OF_RANGE"] = "A numeric value in the payload exceeds the supported exact decimal range.",
+            ["AUDIT_JSON_INVALID_NUMBER"] = "A numeric token in the JSON payload is malformed.",
+            ["AUDIT_JSON_INVALID_ENUM"] = "An enumeration value in the payload is not a defined member.",
+            ["AUDIT_JSON_UNSUPPORTED_TYPE"] = "The payload contains a CLR type that cannot be serialized canonically.",
+            ["AUDIT_JSON_CYCLE_DETECTED"] = "The payload contains a circular object reference.",
+            ["AUDIT_JSON_NON_FINITE_NUMBER"] = "Non-finite floating-point values (NaN or Infinity) are not permitted.",
+            ["AUDIT_JSON_UNSUPPORTED_NUMERIC_TYPE"] = "Floating-point numeric types (float and double) are not permitted; use exact decimal.",
+            ["AUDIT_JSON_MAX_DEPTH_EXCEEDED"] = "The payload exceeds the maximum permitted nesting depth of 32.",
+            ["AUDIT_JSON_PAYLOAD_TOO_LARGE"] = "The payload exceeds the maximum permitted canonical UTF-8 size of 256 KiB.",
+            ["AUDIT_JSON_MALFORMED"] = "The input JSON payload is malformed.",
+
+            ["ENTITY_NOT_FOUND"] = "The requested entity was not found.",
+            ["FY_LOCKED"] = "The target financial year is locked and cannot be modified.",
+            ["BUSINESS_RULE_VIOLATION"] = "The requested operation violates an application business rule."
+        }.ToFrozenDictionary(StringComparer.Ordinal);
+
+    protected ApplicationServiceException(string errorCode, string fixedTemplateMessage, Exception? innerException = null)
+        : base(fixedTemplateMessage, FilterSafeInnerException(innerException))
+    {
+        ErrorCode = errorCode;
+    }
+
+    public string ErrorCode { get; }
+
+    public static bool IsKnownErrorCode(string? errorCode) =>
+        errorCode is not null && SafeMessageCatalog.ContainsKey(errorCode);
+
+    public static ApplicationServiceException FromCode(string errorCode, Exception? innerException = null)
+    {
+        string template = ResolveTemplate(errorCode);
+        return new ApplicationServiceException(errorCode, template, innerException);
+    }
+
+    internal static string ResolveTemplate(string? errorCode)
+    {
+        if (errorCode is null || !SafeMessageCatalog.TryGetValue(errorCode, out string? template))
+        {
+            throw new ArgumentOutOfRangeException(nameof(errorCode), "Unknown or invalid application error code.");
+        }
+
+        return template;
+    }
+
+    internal static string? ValidateOptionalIdentifier(string? value, string paramName, bool uppercaseCodeOnly)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        bool valid = uppercaseCodeOnly
+            ? UppercaseCodeRegex().IsMatch(value)
+            : FieldIdentifierRegex().IsMatch(value);
+
+        if (!valid)
+        {
+            throw new ArgumentException("Identifier parameter does not match the permitted safe token format.", paramName);
+        }
+
+        return value;
+    }
+
+    internal static string ValidatePascalIdentifier(string? value, string paramName)
+    {
+        if (value is null || !PascalIdentifierRegex().IsMatch(value))
+        {
+            throw new ArgumentException("EntityType must be a valid ASCII PascalCase identifier.", paramName);
+        }
+
+        return value;
+    }
+
+    internal static string? ValidateSafeEntityKey(string? value, string paramName)
+    {
+        if (value is null)
+        {
+            return null;
+        }
+
+        if (NumericEntityKeyRegex().IsMatch(value)
+            || CanonicalUuidV4Regex().IsMatch(value)
+            || PseudonymizedKeyRegex().IsMatch(value))
+        {
+            return value;
+        }
+
+        throw new ArgumentException(
+            "EntityKey must be a numeric identifier, canonical lowercase UUID v4, or pseudonymized SHA-256 key token.",
+            paramName);
+    }
+
+    private static Exception? FilterSafeInnerException(Exception? innerException) =>
+        innerException is PersistenceException or ApplicationServiceException
+            ? innerException
+            : null;
+
+    [GeneratedRegex("^[A-Z0-9_]{1,64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex UppercaseCodeRegex();
+
+    [GeneratedRegex("^[A-Za-z][A-Za-z0-9_.]{0,63}$", RegexOptions.CultureInvariant)]
+    private static partial Regex FieldIdentifierRegex();
+
+    [GeneratedRegex("^[A-Z][A-Za-z0-9]{0,63}$", RegexOptions.CultureInvariant)]
+    private static partial Regex PascalIdentifierRegex();
+
+    [GeneratedRegex("^[0-9]{1,20}$", RegexOptions.CultureInvariant)]
+    private static partial Regex NumericEntityKeyRegex();
+
+    [GeneratedRegex("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", RegexOptions.CultureInvariant)]
+    private static partial Regex CanonicalUuidV4Regex();
+
+    [GeneratedRegex("^key:sha256:[0-9a-f]{64}$", RegexOptions.CultureInvariant)]
+    private static partial Regex PseudonymizedKeyRegex();
+}
+
+/// <summary>
+/// Raised when caller input fails application validation rules. Always carries a fixed catalog message,
+/// validated ASCII field identifier, and <c>InnerException == null</c>.
+/// </summary>
+public sealed class ApplicationValidationException : ApplicationServiceException
+{
+    private ApplicationValidationException(string errorCode, string templateMessage, string? fieldName)
+        : base(errorCode, templateMessage, innerException: null)
+    {
+        FieldName = fieldName;
+    }
+
+    public string? FieldName { get; }
+
+    public static ApplicationValidationException Create(string errorCode, string? fieldName = null)
+    {
+        string template = ResolveTemplate(errorCode);
+        string? validatedField = ValidateOptionalIdentifier(fieldName, nameof(fieldName), uppercaseCodeOnly: false);
+        return new ApplicationValidationException(errorCode, template, validatedField);
+    }
+}
+
+/// <summary>
+/// Raised when a valid request violates an application business rule.
+/// </summary>
+public sealed class BusinessRuleViolationException : ApplicationServiceException
+{
+    private BusinessRuleViolationException(
+        string errorCode,
+        string templateMessage,
+        string? ruleCode,
+        Exception? innerException)
+        : base(errorCode, templateMessage, innerException)
+    {
+        RuleCode = ruleCode;
+    }
+
+    public string? RuleCode { get; }
+
+    public static BusinessRuleViolationException Create(
+        string errorCode,
+        string? ruleCode = null,
+        Exception? innerException = null)
+    {
+        string template = ResolveTemplate(errorCode);
+        string? validatedRule = ValidateOptionalIdentifier(ruleCode, nameof(ruleCode), uppercaseCodeOnly: true);
+        return new BusinessRuleViolationException(errorCode, template, validatedRule, innerException);
+    }
+}
+
+/// <summary>
+/// Raised when a referenced entity does not exist. Never interpolates raw entity keys into the message.
+/// </summary>
+public sealed class EntityNotFoundException : ApplicationServiceException
+{
+    private EntityNotFoundException(string entityType, string? entityKey)
+        : base("ENTITY_NOT_FOUND", ResolveTemplate("ENTITY_NOT_FOUND"), innerException: null)
+    {
+        EntityType = entityType;
+        EntityKey = entityKey;
+    }
+
+    public string EntityType { get; }
+
+    public string? EntityKey { get; }
+
+    public static EntityNotFoundException Create(string entityType, string? safeEntityId = null)
+    {
+        string validatedType = ValidatePascalIdentifier(entityType, nameof(entityType));
+        string? validatedKey = ValidateSafeEntityKey(safeEntityId, nameof(safeEntityId));
+        return new EntityNotFoundException(validatedType, validatedKey);
+    }
+}
+
+/// <summary>
+/// Raised when a mutation targets a locked financial year.
+/// </summary>
+public sealed class FinancialYearLockedException : ApplicationServiceException
+{
+    private FinancialYearLockedException(long financialYearId)
+        : base("FY_LOCKED", ResolveTemplate("FY_LOCKED"), innerException: null)
+    {
+        FinancialYearId = financialYearId;
+    }
+
+    public long FinancialYearId { get; }
+
+    public static FinancialYearLockedException Create(long financialYearId)
+    {
+        if (financialYearId <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(financialYearId),
+                string.Format(CultureInfo.InvariantCulture, "FinancialYearId must be positive."));
+        }
+
+        return new FinancialYearLockedException(financialYearId);
+    }
+}
+

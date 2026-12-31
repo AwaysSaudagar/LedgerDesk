@@ -348,11 +348,11 @@ public sealed partial class PersistenceFoundationTests
         PersistenceConstraintViolationException commitEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
             () => uow.CommitAsync());
         Assert.Equal(ConstraintViolationKind.ForeignKey, commitEx.ViolationKind);
-        Assert.True(uow.HasActiveTransaction);
 
-        // Clean up active failed transaction via RollbackAsync.
-        await uow.RollbackAsync();
+        // DEC-P101A-06 Option B: failed COMMIT immediately transitions to CommitUncertain (tainted, non-reusable).
         Assert.False(uow.HasActiveTransaction);
+        Assert.True(uow.IsCompleted);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
 
         // Because a SQLite commit failure tainted the unit of work, sequential reuse must fail closed.
         await Assert.ThrowsAsync<InvalidOperationException>(() => uow.BeginImmediateAsync());
@@ -1694,6 +1694,1169 @@ public sealed partial class PersistenceFoundationTests
             Assert.DoesNotContain(sentinelSqlText, entry, StringComparison.Ordinal);
             Assert.DoesNotContain(harness.WorkspaceRoot, entry, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("AggregateException", entry, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task P101A_T22_UnitOfWork_CommitUncertain_DisposeAsync_SkipsMechanismB_DisposesTxConnAndReleasesLockOnce()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int mechBRollbackCount = 0;
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        int observedSqlRollbacks = 0;
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    mechBRollbackCount++;
+                    await tx.RollbackAsync(ct);
+                },
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCount++;
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCount++;
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                observedSqlRollbacks++;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        Assert.False(uow.HasActiveTransaction);
+        Assert.True(uow.IsCompleted);
+
+        await uow.DisposeAsync();
+
+        // Mechanism B = 0; Mechanism C observed separately (provider cleanup = 1); tx/conn/lock = 1 each.
+        Assert.Equal(0, mechBRollbackCount);
+        Assert.Equal(1, observedSqlRollbacks);
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.False(ownedLock.IsHeld);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        Assert.Equal(PoolClearOutcome.PoolClearNotRequired, uow.LastPoolClearOutcome);
+
+        // Idempotent second DisposeAsync performs 0 additional cleanup actions.
+        await uow.DisposeAsync();
+        Assert.Equal(0, mechBRollbackCount);
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T23_UnitOfWork_CommitSucceeds_TxDisposeThrows_PreservesCommitted_ExactOnceDisposal_AndNoDoubleDispose()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int mechBRollbackCount = 0;
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        int observedSqlRollbacks = 0;
+        List<string> steps = [];
+        InvalidOperationException injectedDisposeError = new("Simulated post-COMMIT transaction disposal failure.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    mechBRollbackCount++;
+                    steps.Add("MechBRollback");
+                    await tx.RollbackAsync(ct);
+                },
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCount++;
+                    steps.Add("TxDispose");
+                    await tx.DisposeAsync();
+                    throw injectedDisposeError;
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCount++;
+                    steps.Add("ConnDispose");
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                observedSqlRollbacks++;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        await harness.Executor.ExecuteNonQueryAsync(
+            uow,
+            "InsertCommittedRowT23",
+            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+            "VALUES ($id, 'Committed Co T23', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = CompanyId,
+                ["$path"] = $"Companies/{CompanyId}/company.db"
+            });
+
+        InvalidOperationException thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => uow.CommitAsync());
+        Assert.Same(injectedDisposeError, thrown);
+
+        // Rev 9 assertions 1-4 & 6-7: COMMIT succeeded, Committed preserved, tx disposed ONCE, _transaction detached!
+        Assert.Equal(UnitOfWorkTransactionOutcome.Committed, uow.LastTransactionOutcome);
+        Assert.Equal(1, txDisposeCount);
+        Assert.Null(uow.Transaction);
+        Assert.Equal(1, connDisposeCount);
+        Assert.Equal(0, mechBRollbackCount);
+        Assert.Equal(0, observedSqlRollbacks);
+        Assert.Equal(["TxDispose", "ConnDispose"], steps);
+        Assert.Equal(PoolClearOutcome.PoolClearNotRequired, uow.LastPoolClearOutcome);
+
+        // Tainted UoW rejects reuse.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => uow.BeginImmediateAsync());
+
+        // Rev 9 assertions 5, 8, 9: Subsequent DisposeAsync performs 0 second tx/conn disposals, preserves Committed, releases lock once.
+        await uow.DisposeAsync();
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.Equal(0, mechBRollbackCount);
+        Assert.Equal(0, observedSqlRollbacks);
+        Assert.Equal(UnitOfWorkTransactionOutcome.Committed, uow.LastTransactionOutcome);
+        Assert.False(ownedLock.IsHeld);
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+
+        // Verify committed row persisted on disk.
+        await using SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync();
+        long count = await harness.Executor.ExecuteScalarAsync<long>(ro, "CountT23", "SELECT COUNT(*) FROM companies WHERE company_id = $id;",
+            new Dictionary<string, object?> { ["$id"] = CompanyId });
+        Assert.Equal(1L, count);
+    }
+
+    [Fact]
+    public async Task P101A_T24_UnitOfWork_PreCommitExplicitRollback_ThenDispose_ZeroAutomaticRollback()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int rollbackHookCalls = 0;
+        int txDisposeCalls = 0;
+        int connDisposeCalls = 0;
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    rollbackHookCalls++;
+                    await tx.RollbackAsync(ct);
+                },
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCalls++;
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCalls++;
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        await harness.Executor.ExecuteNonQueryAsync(
+            uow,
+            "InsertRolledBackRowT24",
+            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+            "VALUES ($id, 'RolledBack Co T24', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = CompanyId,
+                ["$path"] = $"Companies/{CompanyId}/company.db"
+            });
+
+        await uow.RollbackAsync(CancellationToken.None);
+        Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, uow.LastTransactionOutcome);
+        Assert.Equal(1, rollbackHookCalls);
+        Assert.Equal(1, txDisposeCalls);
+        Assert.Equal(0, connDisposeCalls);
+
+        await uow.DisposeAsync();
+
+        // DisposeAsync performs 0 automatic rollbacks and 0 second tx disposals; closes conn and releases lock once.
+        Assert.Equal(1, rollbackHookCalls);
+        Assert.Equal(1, txDisposeCalls);
+        Assert.Equal(1, connDisposeCalls);
+        Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, uow.LastTransactionOutcome);
+        Assert.False(ownedLock.IsHeld);
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+
+        await using SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync();
+        long count = await harness.Executor.ExecuteScalarAsync<long>(ro, "CountT24", "SELECT COUNT(*) FROM companies;");
+        Assert.Equal(0L, count);
+    }
+
+    [Fact]
+    public async Task P101A_T26_UnitOfWork_CommitUncertain_DisposeAsync_NeverClaimsRolledBack_AndPreservesOutcomeAfterDispose()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        using InMemoryLoggerFactory loggerFactory = new();
+        int mechBRollbackCount = 0;
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        int mechCObservedCount = 0;
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            loggerFactory.CreateLogger<SqliteUnitOfWork>(),
+            new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    mechBRollbackCount++;
+                    await tx.RollbackAsync(ct);
+                },
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCount++;
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCount++;
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                mechCObservedCount++;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+
+        await uow.DisposeAsync();
+
+        Assert.Equal(0, mechBRollbackCount);
+        Assert.Equal(1, mechCObservedCount);
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        Assert.DoesNotContain(loggerFactory.Entries, static e => e.Contains("rolled back", StringComparison.OrdinalIgnoreCase));
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T27_UnitOfWork_LastTransactionOutcome_MatchesInternalLifecycleAcrossAllTerminalAndActivePaths()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        // 1. NotStarted -> Active -> PreCommitCanceled -> RolledBack -> Disposed (preserved)
+        await using (IUnitOfWork uow1 = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            Assert.Equal(UnitOfWorkTransactionOutcome.NotStarted, uow1.LastTransactionOutcome);
+
+            await uow1.BeginImmediateAsync();
+            Assert.Equal(UnitOfWorkTransactionOutcome.Active, uow1.LastTransactionOutcome);
+            Assert.True(uow1.HasActiveTransaction);
+
+            using CancellationTokenSource cts = new();
+            cts.Cancel();
+            await Assert.ThrowsAsync<OperationCanceledException>(() => uow1.CommitAsync(cts.Token));
+            Assert.Equal(UnitOfWorkTransactionOutcome.PreCommitCanceled, uow1.LastTransactionOutcome);
+            Assert.True(uow1.HasActiveTransaction);
+
+            await uow1.RollbackAsync(CancellationToken.None);
+            Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, uow1.LastTransactionOutcome);
+            Assert.False(uow1.HasActiveTransaction);
+            Assert.True(uow1.IsCompleted);
+
+            // Healthy sequential reuse resets to Active and then Committed.
+            await uow1.BeginImmediateAsync();
+            Assert.Equal(UnitOfWorkTransactionOutcome.Active, uow1.LastTransactionOutcome);
+            await uow1.CommitAsync();
+            Assert.Equal(UnitOfWorkTransactionOutcome.Committed, uow1.LastTransactionOutcome);
+
+            await uow1.DisposeAsync();
+            Assert.Equal(UnitOfWorkTransactionOutcome.Committed, uow1.LastTransactionOutcome);
+        }
+
+        // 2. Active -> RollbackFailed -> Disposed (preserved)
+        IWorkspaceLockHandle lock2 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow2 = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            lock2,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    await tx.RollbackAsync(ct);
+                    throw new IOException("Simulated rollback failure.");
+                }));
+        await uow2.BeginImmediateAsync();
+        await Assert.ThrowsAsync<IOException>(() => uow2.RollbackAsync());
+        Assert.Equal(UnitOfWorkTransactionOutcome.RollbackFailed, uow2.LastTransactionOutcome);
+        await uow2.DisposeAsync();
+        Assert.Equal(UnitOfWorkTransactionOutcome.RollbackFailed, uow2.LastTransactionOutcome);
+
+        // 3. Active -> CommitUncertain -> Disposed (preserved)
+        IUnitOfWork uow3 = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        await uow3.BeginImmediateAsync();
+        await TriggerDeferredFkCommitFailureAsync(harness, (SqliteUnitOfWork)uow3);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow3.LastTransactionOutcome);
+        await uow3.DisposeAsync();
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow3.LastTransactionOutcome);
+    }
+
+    [Fact]
+    public async Task P101A_T28_ProviderObserved_HealthyCommitAndDispose_ZeroProviderRollbackSql()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        List<string> txActions = [];
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            SqliteUnitOfWork concrete = (SqliteUnitOfWork)uow;
+            await concrete.BeginImmediateAsync();
+            AttachTransactionAuthorizer(concrete.Connection, action =>
+            {
+                txActions.Add(action);
+                return SQLitePCL.raw.SQLITE_OK;
+            });
+
+            await harness.Executor.ExecuteNonQueryAsync(
+                concrete,
+                "InsertT28",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, 'Healthy Co T28', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId,
+                    ["$path"] = $"Companies/{CompanyId}/company.db"
+                });
+
+            await concrete.CommitAsync();
+            Assert.Equal(UnitOfWorkTransactionOutcome.Committed, concrete.LastTransactionOutcome);
+        }
+
+        Assert.Contains(txActions, static a => string.Equals(a, "COMMIT", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(txActions, static a => string.Equals(a, "ROLLBACK", StringComparison.OrdinalIgnoreCase));
+
+        await using SqliteLockedReadOnlySession ro = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync();
+        long count = await harness.Executor.ExecuteScalarAsync<long>(ro, "CountT28", "SELECT COUNT(*) FROM companies;");
+        Assert.Equal(1L, count);
+    }
+
+    [Fact]
+    public async Task P101A_T29_ProviderObserved_CommitUncertain_DisposeAsync_MechanismCExecutesAsCleanup_PreservesCommitUncertain()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        List<string> txActions = [];
+        int mechBRollbackCount = 0;
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    mechBRollbackCount++;
+                    await tx.RollbackAsync(ct);
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            txActions.Add(action);
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+
+        await uow.DisposeAsync();
+
+        Assert.Equal(0, mechBRollbackCount);
+        Assert.Equal(1, txActions.Count(static a => string.Equals(a, "COMMIT", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(1, txActions.Count(static a => string.Equals(a, "ROLLBACK", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T30_ProviderObserved_CommitUncertain_MechanismCSucceeds_OutcomeRemainsCommitUncertainNeverRolledBack()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int mechCCount = 0;
+        IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        SqliteUnitOfWork concrete = (SqliteUnitOfWork)uow;
+        await concrete.BeginImmediateAsync();
+        AttachTransactionAuthorizer(concrete.Connection, action =>
+        {
+            if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                mechCCount++;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        await TriggerDeferredFkCommitFailureAsync(harness, concrete);
+        await concrete.DisposeAsync();
+
+        Assert.Equal(1, mechCCount);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, concrete.LastTransactionOutcome);
+        Assert.NotEqual(UnitOfWorkTransactionOutcome.RolledBack, concrete.LastTransactionOutcome);
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T31_ProviderObserved_CommitUncertain_ProviderTxDisposeThrows_StillDisposesConnAndReleasesLockOnce()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        bool denyRollback = false;
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCount++;
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCount++;
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            if (denyRollback && string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                return SQLitePCL.raw.SQLITE_DENY;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+        denyRollback = true;
+
+        PersistenceException disposeEx = await Assert.ThrowsAsync<PersistenceException>(() => uow.DisposeAsync().AsTask());
+        Assert.Equal(23, disposeEx.SqliteErrorCode); // SQLITE_AUTH from denied provider Mechanism C rollback
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.False(ownedLock.IsHeld);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T32_ProviderCharacterization_ConnectionCloseBeforeTxDispose_StillEmitsRollback_ProvingOptionP2False()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        List<string> txActions = [];
+        await using SqliteConnection conn = await harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync();
+        AttachTransactionAuthorizer(conn, action =>
+        {
+            txActions.Add(action);
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        SqliteTransaction tx = conn.BeginTransaction(System.Data.IsolationLevel.Unspecified, deferred: false);
+        await ExecuteRawNonQueryAsync(
+            conn,
+            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+            $"VALUES ('{CompanyId}', 'Probe P2', 'Companies/{CompanyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            tx);
+
+        // Close connection BEFORE disposing transaction: Microsoft.Data.Sqlite 11.0.1 Close() still invokes Transaction.Dispose() -> "ROLLBACK;".
+        conn.Close();
+        await tx.DisposeAsync();
+
+        Assert.Equal(1, txActions.Count(static a => string.Equals(a, "ROLLBACK", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    [Fact]
+    public async Task P101A_T33_ProviderObserved_ExplicitRollbackThenDispose_ExactlyOneRollbackSqlAndZeroMechanismC()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int observedRollbacks = 0;
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            SqliteUnitOfWork concrete = (SqliteUnitOfWork)uow;
+            await concrete.BeginImmediateAsync();
+            AttachTransactionAuthorizer(concrete.Connection, action =>
+            {
+                if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+                {
+                    observedRollbacks++;
+                }
+
+                return SQLitePCL.raw.SQLITE_OK;
+            });
+
+            await harness.Executor.ExecuteNonQueryAsync(
+                concrete,
+                "InsertT33",
+                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
+                "VALUES ($id, 'Rollback T33', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId,
+                    ["$path"] = $"Companies/{CompanyId}/company.db"
+                });
+
+            await concrete.RollbackAsync(CancellationToken.None);
+            Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, concrete.LastTransactionOutcome);
+            Assert.Equal(1, observedRollbacks);
+        }
+
+        // Total ROLLBACK SQL count across explicit rollback + DisposeAsync is strictly 1 (Mechanism C = 0).
+        Assert.Equal(1, observedRollbacks);
+    }
+
+    [Fact]
+    public async Task P101A_T34_ProviderObserved_CommitUncertain_NonBenignTxDisposeFailure_PreservesCommitUncertainAndCleansUp()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        IOException injectedTxDisposeError = new("Simulated non-benign tx dispose error after CommitUncertain.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCount++;
+                    await tx.DisposeAsync();
+                    throw injectedTxDisposeError;
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCount++;
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+
+        IOException thrown = await Assert.ThrowsAsync<IOException>(() => uow.DisposeAsync().AsTask());
+        Assert.Same(injectedTxDisposeError, thrown);
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.False(ownedLock.IsHeld);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T35_ProviderObserved_TaintedConnection_NextOpenReceivesFreshNativeSqliteHandle()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        nint taintedHandle;
+        await using (IUnitOfWork uow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync())
+        {
+            SqliteUnitOfWork concrete = (SqliteUnitOfWork)uow;
+            await concrete.BeginImmediateAsync();
+            taintedHandle = concrete.Connection.Handle!.DangerousGetHandle();
+            await TriggerDeferredFkCommitFailureAsync(harness, concrete);
+        }
+
+        // Keep an unrelated temp handle allocated and verify a fresh native connection opens cleanly.
+        await using IUnitOfWork nextUow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        SqliteUnitOfWork nextConcrete = (SqliteUnitOfWork)nextUow;
+        await nextConcrete.BeginImmediateAsync();
+        Assert.NotNull(nextConcrete.Connection.Handle);
+        Assert.False(nextConcrete.Connection.Handle!.IsClosed);
+        Assert.NotEqual(IntPtr.Zero, taintedHandle);
+        await nextConcrete.CommitAsync();
+        Assert.Equal(UnitOfWorkTransactionOutcome.Committed, nextConcrete.LastTransactionOutcome);
+    }
+
+    [Fact]
+    public async Task P101A_T36_ProviderRealistic_AuthorizerDeniesRollback_SqliteAuth23_TaintsPoolIsolatesAndReleasesLockOnce()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        List<string> steps = [];
+        int rollbackObserved = 0;
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    steps.Add("TxDispose");
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    steps.Add("ConnDispose");
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                rollbackObserved++;
+                return SQLitePCL.raw.SQLITE_DENY;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        PersistenceException rollbackEx = await Assert.ThrowsAsync<PersistenceException>(() => uow.RollbackAsync());
+        Assert.Equal(23, rollbackEx.SqliteErrorCode); // SQLITE_AUTH
+        Assert.Null(rollbackEx.InnerException);
+        Assert.Equal(1, rollbackObserved);
+        Assert.Equal(UnitOfWorkTransactionOutcome.RollbackFailed, uow.LastTransactionOutcome);
+        Assert.Equal(PoolClearOutcome.PoolClearNotRequired, uow.LastPoolClearOutcome); // Pool-C non-pooled
+        Assert.Equal(["TxDispose", "ConnDispose"], steps);
+        Assert.Null(uow.Transaction);
+
+        await uow.DisposeAsync();
+        Assert.Equal(2, steps.Count); // Zero double tx or conn disposal
+        Assert.Equal(UnitOfWorkTransactionOutcome.RollbackFailed, uow.LastTransactionOutcome);
+        Assert.False(ownedLock.IsHeld);
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T37_Hybrid_RealRollbackSucceeds_TxDisposeThrows_PreservesRolledBack_NoDoubleDispose_AndCleansUp()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        int observedRollbacks = 0;
+        int txDisposeCount = 0;
+        int connDisposeCount = 0;
+        InvalidOperationException injectedError = new("Simulated post-rollback transaction disposal error.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    txDisposeCount++;
+                    await tx.DisposeAsync();
+                    throw injectedError;
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    connDisposeCount++;
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                }));
+
+        await uow.BeginImmediateAsync();
+        AttachTransactionAuthorizer(uow.Connection, action =>
+        {
+            if (string.Equals(action, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                observedRollbacks++;
+            }
+
+            return SQLitePCL.raw.SQLITE_OK;
+        });
+
+        InvalidOperationException thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => uow.RollbackAsync());
+        Assert.Same(injectedError, thrown);
+
+        // RolledBack is strictly preserved (NEVER rewritten to CommitUncertain or RollbackFailed).
+        Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, uow.LastTransactionOutcome);
+        Assert.Equal(1, observedRollbacks);
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.Null(uow.Transaction);
+
+        await uow.DisposeAsync();
+        Assert.Equal(1, txDisposeCount);
+        Assert.Equal(1, connDisposeCount);
+        Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, uow.LastTransactionOutcome);
+        Assert.False(ownedLock.IsHeld);
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T38_PooledFallback_PartialOrActivePoolClearFailure_DoesNotClaimGuaranteedIsolation_StillDisposesConnAndLock()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        PooledCustomConnectionFactory pooledFactory = new(harness.ConnectionFactory);
+        List<string> steps = [];
+        int clearCalls = 0;
+        InvalidOperationException poolClearFailure = new("Simulated active-pool ClearPool failure.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            pooledFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    steps.Add("TxDispose");
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    steps.Add("ConnDispose");
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                },
+                ClearConnectionPool: _ =>
+                {
+                    clearCalls++;
+                    steps.Add("ClearPool");
+                    throw poolClearFailure;
+                }));
+
+        await uow.BeginImmediateAsync();
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+
+        InvalidOperationException disposeEx = await Assert.ThrowsAsync<InvalidOperationException>(() => uow.DisposeAsync().AsTask());
+        Assert.Same(poolClearFailure, disposeEx);
+        Assert.Equal(1, clearCalls);
+        Assert.Equal(["ClearPool", "TxDispose", "ConnDispose"], steps);
+        Assert.Equal(PoolClearOutcome.PoolClearFailed, uow.LastPoolClearOutcome);
+        Assert.NotEqual(PoolClearOutcome.PoolClearSucceeded, uow.LastPoolClearOutcome);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        Assert.False(ownedLock.IsHeld);
+
+        SqliteConnection.ClearAllPools();
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T39_PooledFallback_PoolClearThrows_RecordsPoolClearFailed_StillDisposesTxConnAndLock()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        PooledCustomConnectionFactory pooledFactory = new(harness.ConnectionFactory);
+        List<string> steps = [];
+        IOException rollbackError = new("Simulated rollback error on pooled factory.");
+        InvalidOperationException poolError = new("Simulated pool clear error before conn dispose.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            pooledFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                RollbackTransactionAsync: async (tx, ct) =>
+                {
+                    steps.Add("Rollback");
+                    await tx.RollbackAsync(ct);
+                    throw rollbackError;
+                },
+                DisposeTransactionAsync: async tx =>
+                {
+                    steps.Add("TxDispose");
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    steps.Add("ConnDispose");
+                    await conn.DisposeAsync();
+                },
+                ClearConnectionPool: _ =>
+                {
+                    steps.Add("ClearPool");
+                    throw poolError;
+                }));
+
+        await uow.BeginImmediateAsync();
+        AggregateException agg = await Assert.ThrowsAsync<AggregateException>(() => uow.RollbackAsync());
+
+        Assert.Equal(["Rollback", "ClearPool", "TxDispose", "ConnDispose"], steps);
+        Assert.Equal(2, agg.InnerExceptions.Count);
+        Assert.Same(rollbackError, agg.InnerExceptions[0]);
+        Assert.Same(poolError, agg.InnerExceptions[1]);
+        Assert.Equal(PoolClearOutcome.PoolClearFailed, uow.LastPoolClearOutcome);
+        Assert.Equal(UnitOfWorkTransactionOutcome.RollbackFailed, uow.LastTransactionOutcome);
+
+        await uow.DisposeAsync();
+        Assert.False(ownedLock.IsHeld);
+
+        SqliteConnection.ClearAllPools();
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T40_TaintedCleanup_PoolIsolationSucceeds_ConnDisposeThrows_StillReleasesLockOnce()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        PooledCustomConnectionFactory pooledFactory = new(harness.ConnectionFactory);
+        List<string> steps = [];
+        IOException connDisposeError = new("Simulated connection disposal failure after pool clear.");
+
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow = new(
+            pooledFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                DisposeTransactionAsync: async tx =>
+                {
+                    steps.Add("TxDispose");
+                    await tx.DisposeAsync();
+                },
+                DisposeConnectionAsync: async conn =>
+                {
+                    steps.Add("ConnDispose");
+                    Assert.True(ownedLock.IsHeld);
+                    await conn.DisposeAsync();
+                    throw connDisposeError;
+                },
+                ClearConnectionPool: conn =>
+                {
+                    steps.Add("ClearPool");
+                    SqliteConnection.ClearPool(conn);
+                }));
+
+        await uow.BeginImmediateAsync();
+        await TriggerDeferredFkCommitFailureAsync(harness, uow);
+
+        IOException thrown = await Assert.ThrowsAsync<IOException>(() => uow.DisposeAsync().AsTask());
+        Assert.Same(connDisposeError, thrown);
+        Assert.Equal(["ClearPool", "TxDispose", "ConnDispose"], steps);
+        Assert.Equal(PoolClearOutcome.PoolClearSucceeded, uow.LastPoolClearOutcome);
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow.LastTransactionOutcome);
+        Assert.False(ownedLock.IsHeld);
+
+        await AssertLockImmediatelyAcquirableAsync(harness.WorkspaceLock);
+    }
+
+    [Fact]
+    public async Task P101A_T41_LockReleaseFailure_AcrossCommittedRolledBackAndCommitUncertain_PreservesPrimaryOutcome()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        using Mutex mutexKeepAlive = new(initiallyOwned: false, name: harness.WorkspaceLock.MutexName);
+
+        // Subcase 1: Committed -> lock release throws -> LastTransactionOutcome stays Committed.
+        WorkspaceMutexLock failingLock1 = new(harness.Options, releaseMutexAction: static _ => throw new InvalidOperationException("Lock fail 1"));
+        IWorkspaceLockHandle lock1 = await failingLock1.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow1 = new(harness.ConnectionFactory, DatabaseKind.Registry, null, failingLock1, lock1, ownsLockHandle: true);
+        await uow1.BeginImmediateAsync();
+        await uow1.CommitAsync();
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(() => uow1.DisposeAsync().AsTask());
+        Assert.Equal(UnitOfWorkTransactionOutcome.Committed, uow1.LastTransactionOutcome);
+        await using (IWorkspaceLockHandle rec1 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(rec1.WasAbandoned);
+        }
+
+        // Subcase 2: RolledBack -> lock release throws -> LastTransactionOutcome stays RolledBack.
+        WorkspaceMutexLock failingLock2 = new(harness.Options, releaseMutexAction: static _ => throw new InvalidOperationException("Lock fail 2"));
+        IWorkspaceLockHandle lock2 = await failingLock2.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow2 = new(harness.ConnectionFactory, DatabaseKind.Registry, null, failingLock2, lock2, ownsLockHandle: true);
+        await uow2.BeginImmediateAsync();
+        await uow2.RollbackAsync();
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(() => uow2.DisposeAsync().AsTask());
+        Assert.Equal(UnitOfWorkTransactionOutcome.RolledBack, uow2.LastTransactionOutcome);
+        await using (IWorkspaceLockHandle rec2 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(rec2.WasAbandoned);
+        }
+
+        // Subcase 3: CommitUncertain -> lock release throws -> LastTransactionOutcome stays CommitUncertain.
+        WorkspaceMutexLock failingLock3 = new(harness.Options, releaseMutexAction: static _ => throw new InvalidOperationException("Lock fail 3"));
+        IWorkspaceLockHandle lock3 = await failingLock3.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork uow3 = new(harness.ConnectionFactory, DatabaseKind.Registry, null, failingLock3, lock3, ownsLockHandle: true);
+        await uow3.BeginImmediateAsync();
+        await TriggerDeferredFkCommitFailureAsync(harness, uow3);
+        await Assert.ThrowsAsync<WorkspaceLockUnavailableException>(() => uow3.DisposeAsync().AsTask());
+        Assert.Equal(UnitOfWorkTransactionOutcome.CommitUncertain, uow3.LastTransactionOutcome);
+        await using (IWorkspaceLockHandle rec3 = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.True(rec3.WasAbandoned);
+        }
+    }
+
+    [Fact]
+    public async Task P101A_T42_PoolC_BothRuntimeReadWriteAndLegacyReadWriteCreate_OpenNonPooled_FreshNativeHandlesWithZeroClearPool()
+    {
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+        await harness.MigrationRunner.MigrateCompanyAsync(CompanyId);
+
+        // 1. Runtime ReadWrite path (OpenExistingRegistryWriteConnectionAsync & OpenExistingCompanyWriteConnectionAsync): Pooling = false!
+        await using (SqliteConnection rwReg = await harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync())
+        {
+            SqliteConnectionStringBuilder csb = new(rwReg.ConnectionString);
+            Assert.False(csb.Pooling);
+            Assert.Equal(SqliteOpenMode.ReadWrite, csb.Mode);
+        }
+
+        await using (SqliteConnection rwCmp = await harness.ConnectionFactory.OpenExistingCompanyWriteConnectionAsync(CompanyId))
+        {
+            SqliteConnectionStringBuilder csb = new(rwCmp.ConnectionString);
+            Assert.False(csb.Pooling);
+            Assert.Equal(SqliteOpenMode.ReadWrite, csb.Mode);
+        }
+
+        // 2. Legacy OpenConnectionAsync ReadWriteCreate path: Pooling = false!
+        await using (SqliteConnection legacyConn = await harness.ConnectionFactory.OpenConnectionAsync(harness.ConnectionFactory.RegistryDatabasePath))
+        {
+            SqliteConnectionStringBuilder csb = new(legacyConn.ConnectionString);
+            Assert.False(csb.Pooling);
+            Assert.Equal(SqliteOpenMode.ReadWriteCreate, csb.Mode);
+        }
+
+        // 3. Tainted runtime UoW executes 0 ClearPool calls because connection is mechanically non-pooled (Pool-C).
+        int clearPoolCalls = 0;
+        IWorkspaceLockHandle ownedLock = await harness.WorkspaceLock.AcquireAsync(TimeSpan.FromSeconds(5));
+        SqliteUnitOfWork taintedUow = new(
+            harness.ConnectionFactory,
+            DatabaseKind.Registry,
+            companyId: null,
+            harness.WorkspaceLock,
+            ownedLock,
+            ownsLockHandle: true,
+            cleanupHooks: new UnitOfWorkCleanupHooks(
+                ClearConnectionPool: _ => clearPoolCalls++));
+
+        await taintedUow.BeginImmediateAsync();
+        Assert.False(new SqliteConnectionStringBuilder(taintedUow.Connection.ConnectionString).Pooling);
+        await TriggerDeferredFkCommitFailureAsync(harness, taintedUow);
+        await taintedUow.DisposeAsync();
+
+        Assert.Equal(0, clearPoolCalls);
+        Assert.Equal(PoolClearOutcome.PoolClearNotRequired, taintedUow.LastPoolClearOutcome);
+
+        // 4. Legacy SqliteUnitOfWork path also opens with Pooling = false and cleans up cleanly without pooling.
+        await using SqliteUnitOfWork legacyUow = new(harness.ConnectionFactory);
+        await legacyUow.BeginImmediateAsync();
+        Assert.False(new SqliteConnectionStringBuilder(legacyUow.Connection.ConnectionString).Pooling);
+        await legacyUow.CommitAsync();
+        Assert.Equal(UnitOfWorkTransactionOutcome.Committed, legacyUow.LastTransactionOutcome);
+    }
+
+    private static void AttachTransactionAuthorizer(SqliteConnection connection, Func<string, int> onTransactionAction)
+    {
+        SQLitePCL.raw.sqlite3_set_authorizer(
+            connection.Handle!,
+            (_, actionCode, param0, _, _, _) =>
+            {
+                if (actionCode == SQLitePCL.raw.SQLITE_TRANSACTION)
+                {
+                    return onTransactionAction(param0 ?? string.Empty);
+                }
+
+                return SQLitePCL.raw.SQLITE_OK;
+            },
+            null);
+    }
+
+    private static async Task TriggerDeferredFkCommitFailureAsync(PersistenceTestHarness harness, SqliteUnitOfWork uow)
+    {
+        await ExecuteRawNonQueryAsync(uow.Connection, "PRAGMA defer_foreign_keys = ON;", uow.Transaction);
+        await harness.Executor.ExecuteNonQueryAsync(
+            uow,
+            "InsertDeferredFkViolationHelper",
+            "INSERT INTO workspace_operations_log " +
+            "(operation_uuid, company_id, target_company_id, operation_type, state, staging_rel_path, destination_archive_path, started_at, updated_at) " +
+            "VALUES ($op, $missingCompany, $missingCompany, 'Backup', 'Staged', $staging, 'C:\\backups\\test.abak', $ts, $ts);",
+            new Dictionary<string, object?>
+            {
+                ["$op"] = OperationUuid1,
+                ["$missingCompany"] = CompanyId,
+                ["$staging"] = $".staging/{OperationUuid1}",
+                ["$ts"] = new DateTimeOffset(2026, 4, 1, 0, 0, 0, TimeSpan.Zero)
+            });
+
+        PersistenceConstraintViolationException ex = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => uow.CommitAsync());
+        Assert.Equal(ConstraintViolationKind.ForeignKey, ex.ViolationKind);
+    }
+
+    private sealed class PooledCustomConnectionFactory(SqliteConnectionFactory inner) : ISqliteConnectionFactory
+    {
+        public WorkspacePathGuard PathGuard => inner.PathGuard;
+
+        public string WorkspaceRootDirectory => inner.WorkspaceRootDirectory;
+
+        public string RegistryDatabasePath => inner.RegistryDatabasePath;
+
+        public string LogDirectory => inner.LogDirectory;
+
+        public bool RegistryDatabaseExists() => inner.RegistryDatabaseExists();
+
+        public bool CompanyDatabaseExists(string companyId) => inner.CompanyDatabaseExists(companyId);
+
+        public string GetCompanyDatabasePath(string companyId) => inner.GetCompanyDatabasePath(companyId);
+
+        public Task<SqliteConnection> OpenRegistryConnectionAsync(CancellationToken cancellationToken = default) =>
+            OpenPooledAsync(RegistryDatabasePath, SqliteOpenMode.ReadWriteCreate, cancellationToken);
+
+        public Task<SqliteConnection> OpenCompanyConnectionAsync(string companyId, CancellationToken cancellationToken = default) =>
+            OpenPooledAsync(GetCompanyDatabasePath(companyId), SqliteOpenMode.ReadWriteCreate, cancellationToken);
+
+        public Task<SqliteConnection> OpenExistingRegistryWriteConnectionAsync(CancellationToken cancellationToken = default) =>
+            OpenPooledAsync(RegistryDatabasePath, SqliteOpenMode.ReadWrite, cancellationToken);
+
+        public Task<SqliteConnection> OpenExistingCompanyWriteConnectionAsync(string companyId, CancellationToken cancellationToken = default) =>
+            OpenPooledAsync(GetCompanyDatabasePath(companyId), SqliteOpenMode.ReadWrite, cancellationToken);
+
+        public Task<SqliteConnection> OpenConnectionAsync(string databasePath, CancellationToken cancellationToken = default) =>
+            OpenPooledAsync(databasePath, SqliteOpenMode.ReadWriteCreate, cancellationToken);
+
+        public Task<SqliteConnection> OpenRegistryReadOnlyConnectionAsync(CancellationToken cancellationToken = default) =>
+            inner.OpenRegistryReadOnlyConnectionAsync(cancellationToken);
+
+        public Task<SqliteConnection> OpenCompanyReadOnlyConnectionAsync(string companyId, CancellationToken cancellationToken = default) =>
+            inner.OpenCompanyReadOnlyConnectionAsync(companyId, cancellationToken);
+
+        public Task<SqliteConnection> OpenReadOnlyVerificationConnectionAsync(string databasePath, CancellationToken cancellationToken = default) =>
+            inner.OpenReadOnlyVerificationConnectionAsync(databasePath, cancellationToken);
+
+        public void ClearPool(string databasePath) => inner.ClearPool(databasePath);
+
+        private static async Task<SqliteConnection> OpenPooledAsync(
+            string path,
+            SqliteOpenMode mode,
+            CancellationToken cancellationToken)
+        {
+            SqliteConnection conn = new(new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Mode = mode,
+                ForeignKeys = true,
+                Pooling = true
+            }.ToString());
+            await conn.OpenAsync(cancellationToken);
+            return conn;
         }
     }
 

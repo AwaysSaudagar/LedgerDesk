@@ -1,7 +1,9 @@
 using System.IO;
 using LedgerDesk.Application.Abstractions;
 using LedgerDesk.Application.Abstractions.Repositories;
+using LedgerDesk.Application.Abstractions.Services;
 using LedgerDesk.Application.Reporting;
+using LedgerDesk.Application.Services;
 using LedgerDesk.DataAccess.TypeHandlers;
 using LedgerDesk.Desktop.Composition;
 using LedgerDesk.Desktop.Startup;
@@ -109,9 +111,12 @@ public sealed class CompositionRootAndLoggingTests
                     Assert.Same(repo1, repo2);
                 }
 
-                // Existing Application, Reporting, and Presentation services.
+                // Existing Application, Reporting, and Presentation services (extended in place for P10.1a).
                 ICompanyRegistryRepository registryRepository = provider.GetRequiredService<ICompanyRegistryRepository>();
                 IApplicationHealthReportQuery healthQuery = provider.GetRequiredService<IApplicationHealthReportQuery>();
+                TimeProvider timeProvider = provider.GetRequiredService<TimeProvider>();
+                CompanySettingRedactionPolicy redactionPolicy = provider.GetRequiredService<CompanySettingRedactionPolicy>();
+                ICompanySettingsService companySettingsService = provider.GetRequiredService<ICompanySettingsService>();
                 IWorkspaceDiagnosticsService diagnosticsService = provider.GetRequiredService<IWorkspaceDiagnosticsService>();
                 IReportExportCoordinator reportCoordinator = provider.GetRequiredService<IReportExportCoordinator>();
                 ILoggerFactory loggerFactory = provider.GetRequiredService<ILoggerFactory>();
@@ -119,6 +124,10 @@ public sealed class CompositionRootAndLoggingTests
 
                 Assert.NotNull(registryRepository);
                 Assert.NotNull(healthQuery);
+                Assert.Same(TimeProvider.System, timeProvider);
+                Assert.NotNull(redactionPolicy);
+                Assert.Empty(redactionPolicy.SafeKeyAllowlist);
+                Assert.IsType<CompanySettingsService>(companySettingsService);
                 Assert.NotNull(diagnosticsService);
                 Assert.NotNull(reportCoordinator);
                 Assert.NotNull(loggerFactory);
@@ -154,6 +163,109 @@ public sealed class CompositionRootAndLoggingTests
             string logText = await File.ReadAllTextAsync(logFiles[0]);
             Assert.Contains("Workspace diagnostics collected", logText, StringComparison.Ordinal);
             Assert.Contains("MainWindowViewModel status refreshed", logText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T_P101A_01_CompositionRoot_ResolvesP101aServices_WithExpectedLifetimesAndEmptyDefaultAllowlist()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101a_di1_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            await using (ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                }))
+            {
+                // DEC-P95-05 remains enforced: direct IUnitOfWork is never registered.
+                Assert.Null(provider.GetService<IUnitOfWork>());
+
+                // TimeProvider and CompanySettingRedactionPolicy are singletons (DEC-P101A-01 empty default allowlist).
+                TimeProvider timeProvider1 = provider.GetRequiredService<TimeProvider>();
+                TimeProvider timeProvider2 = provider.GetRequiredService<TimeProvider>();
+                Assert.Same(TimeProvider.System, timeProvider1);
+                Assert.Same(timeProvider1, timeProvider2);
+
+                CompanySettingRedactionPolicy policy1 = provider.GetRequiredService<CompanySettingRedactionPolicy>();
+                CompanySettingRedactionPolicy policy2 = provider.GetRequiredService<CompanySettingRedactionPolicy>();
+                Assert.Same(policy1, policy2);
+                Assert.Empty(policy1.SafeKeyAllowlist);
+
+                // ICompanySettingsService is transient and binds to concrete CompanySettingsService.
+                ICompanySettingsService svc1 = provider.GetRequiredService<ICompanySettingsService>();
+                ICompanySettingsService svc2 = provider.GetRequiredService<ICompanySettingsService>();
+                Assert.IsType<CompanySettingsService>(svc1);
+                Assert.IsType<CompanySettingsService>(svc2);
+                Assert.NotSame(svc1, svc2);
+            }
+
+            // Synchronous disposal compatibility for WPF OnExit.
+            using ServiceProvider syncProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+            Assert.NotNull(syncProvider.GetRequiredService<ICompanySettingsService>());
+            Assert.NotNull(syncProvider.GetRequiredService<CompanySettingRedactionPolicy>());
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void T_P101A_02_CompositionRoot_VerifySmokeTestComposition_ValidatesP101aRegistrationsAndPreservesBoundary()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101a_di2_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            using ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+
+            LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(provider);
+
+            // Missing ICompanySettingsService must fail smoke verification cleanly.
+            ServiceCollection incompleteServices = new();
+            incompleteServices.AddLedgerDeskDesktop(options, serilogLogger);
+            ServiceDescriptor? settingsDescriptor = incompleteServices.FirstOrDefault(
+                static d => d.ServiceType == typeof(ICompanySettingsService));
+            Assert.NotNull(settingsDescriptor);
+            incompleteServices.Remove(settingsDescriptor);
+
+            using ServiceProvider incompleteProvider = incompleteServices.BuildServiceProvider();
+            Assert.Throws<InvalidOperationException>(
+                () => LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(incompleteProvider));
         }
         finally
         {

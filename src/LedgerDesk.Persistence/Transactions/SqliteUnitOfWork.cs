@@ -12,28 +12,47 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace LedgerDesk.Persistence.Transactions;
 
 /// <summary>
-/// Internal Persistence-only fault-injection seam for testing deterministic rollback and disposal
-/// cleanup ordering without modifying production behavior.
+/// Internal Persistence-only classification of tainted-connection pool-clearing outcomes
+/// (<c>DEC-P101A-06.2</c>). Tracked separately from <see cref="UnitOfWorkTransactionOutcome"/>.
+/// </summary>
+internal enum PoolClearOutcome
+{
+    PoolClearNotRequired = 0,
+    PoolClearSucceeded = 1,
+    PoolClearPartiallySucceeded = 2,
+    PoolClearFailed = 3,
+    PoolClearOutcomeUnknown = 4
+}
+
+/// <summary>
+/// Internal Persistence-only fault-injection seam for testing deterministic rollback, pool-isolation,
+/// and disposal cleanup ordering without modifying production behavior.
 /// </summary>
 internal sealed record UnitOfWorkCleanupHooks(
     Func<SqliteTransaction, CancellationToken, Task>? RollbackTransactionAsync = null,
     Func<SqliteTransaction, ValueTask>? DisposeTransactionAsync = null,
-    Func<SqliteConnection, ValueTask>? DisposeConnectionAsync = null);
+    Func<SqliteConnection, ValueTask>? DisposeConnectionAsync = null,
+    Action<SqliteConnection>? ClearConnectionPool = null);
 
 /// <summary>
 /// Hardened SQLite implementation of <see cref="IUnitOfWork"/> and <see cref="ISqliteTransactionContext"/>
-/// enforcing native <c>BEGIN IMMEDIATE</c> write transactions, explicit failure/cancellation lifecycle
-/// states, sanitized exception translation, and deterministic connection-before-lock disposal.
+/// enforcing native <c>BEGIN IMMEDIATE</c> write transactions, unified public/internal transaction
+/// lifecycle states (<c>DEC-P101A-06</c> Option B), Option P1 provider-cleanup semantics, exact-once
+/// transaction disposal, sanitized exception translation, and deterministic connection-before-lock disposal.
 /// </summary>
 public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionContext
 {
     private enum UowState
     {
-        Idle = 0,
+        NotStarted = 0,
         Active = 1,
-        FaultedPendingRollback = 2,
-        IdleCompleted = 3,
-        Disposed = 4
+        PreCommitCanceled = 2,
+        CommitAttempted = 3,
+        Committed = 4,
+        CommitUncertain = 5,
+        RolledBack = 6,
+        RollbackFailed = 7,
+        Disposed = 8
     }
 
     private readonly ISqliteConnectionFactory _connectionFactory;
@@ -47,8 +66,12 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
 
     private SqliteConnection? _connection;
     private SqliteTransaction? _transaction;
-    private UowState _state = UowState.Idle;
+    private UowState _state = UowState.NotStarted;
+    private UnitOfWorkTransactionOutcome _lastOutcome = UnitOfWorkTransactionOutcome.NotStarted;
+    private PoolClearOutcome _lastPoolClearOutcome = PoolClearOutcome.PoolClearNotRequired;
     private bool _connectionTainted;
+    private bool _transactionDisposeAttempted;
+    private bool _poolClearAttempted;
     private int _disposed;
 
     /// <summary>
@@ -111,9 +134,17 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
 
     public string? CompanyId { get; }
 
-    public bool HasActiveTransaction => _state is UowState.Active or UowState.FaultedPendingRollback;
+    public bool HasActiveTransaction => _state is UowState.Active or UowState.PreCommitCanceled;
 
-    public bool IsCompleted => _state is UowState.IdleCompleted or UowState.Disposed;
+    public bool IsCompleted => _state is UowState.Committed
+        or UowState.CommitUncertain
+        or UowState.RolledBack
+        or UowState.RollbackFailed
+        or UowState.Disposed;
+
+    public UnitOfWorkTransactionOutcome LastTransactionOutcome => _lastOutcome;
+
+    internal PoolClearOutcome LastPoolClearOutcome => _lastPoolClearOutcome;
 
     public SqliteConnection? ActiveConnection => _connection;
 
@@ -154,18 +185,18 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-        if (_state == UowState.FaultedPendingRollback)
+        if (_state == UowState.PreCommitCanceled)
         {
             throw new InvalidOperationException(
-                "The current SQLite transaction is faulted pending rollback. Roll back or dispose this unit of work before starting a new transaction.");
+                "The current SQLite transaction was canceled prior to COMMIT and is pending rollback. Roll back or dispose this unit of work before starting a new transaction.");
         }
 
-        if (_state == UowState.Active)
+        if (_state is UowState.Active or UowState.CommitAttempted)
         {
             throw new InvalidOperationException("A SQLite transaction is already active on this unit of work.");
         }
 
-        if (_connectionTainted)
+        if (_connectionTainted || _state is UowState.CommitUncertain or UowState.RollbackFailed)
         {
             throw new InvalidOperationException(
                 "This unit of work experienced a SQLite commit or rollback failure and cannot be reused. Dispose it and create a new unit of work.");
@@ -189,8 +220,13 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
 
             // Native Microsoft.Data.Sqlite BEGIN IMMEDIATE transaction (deferred: false) so
             // SqliteCommand.Transaction and future Dapper calls share a real SqliteTransaction.
+            // Reset per-transaction cleanup flags ONLY when starting a new transaction on a healthy,
+            // untainted unit of work (preserving M1 sequential reuse while forbidding tainted reuse).
             _transaction = _connection.BeginTransaction(IsolationLevel.Unspecified, deferred: false);
-            _state = UowState.Active;
+            _transactionDisposeAttempted = false;
+            _poolClearAttempted = false;
+            _lastPoolClearOutcome = PoolClearOutcome.PoolClearNotRequired;
+            SetState(UowState.Active);
             LogTransactionStarted(_logger, DatabaseKind);
         }
         catch (SqliteException ex)
@@ -205,10 +241,10 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-        if (_state == UowState.FaultedPendingRollback)
+        if (_state == UowState.PreCommitCanceled)
         {
             throw new InvalidOperationException(
-                "Cannot commit a transaction in FaultedPendingRollback state. Call RollbackAsync or dispose this unit of work.");
+                "Cannot commit a transaction in PreCommitCanceled state. Call RollbackAsync or dispose this unit of work.");
         }
 
         if (_state != UowState.Active || _transaction is null || _connection is null)
@@ -219,30 +255,64 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
         ValidateWorkspaceLockIfBound();
 
         // Honor cancellation strictly BEFORE initiating COMMIT; if canceled, transition to
-        // FaultedPendingRollback leaving the transaction open for explicit rollback or disposal.
+        // PreCommitCanceled leaving the transaction open for explicit rollback or disposal.
         if (cancellationToken.IsCancellationRequested)
         {
-            _state = UowState.FaultedPendingRollback;
+            SetState(UowState.PreCommitCanceled);
             throw new OperationCanceledException(
-                "Transaction commit was canceled prior to COMMIT. The transaction remains open in FaultedPendingRollback state and must be rolled back or disposed.",
+                "Transaction commit was canceled prior to COMMIT. The transaction remains open in PreCommitCanceled state and must be rolled back or disposed.",
                 cancellationToken);
         }
 
+        SqliteTransaction transaction = _transaction;
+        SetState(UowState.CommitAttempted);
+
+        // Phase A: Execute provider COMMIT (non-cancelable once initiated).
+        // If COMMIT throws, disposal has NOT occurred yet (_transactionDisposeAttempted remains false).
         try
         {
-            await _transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-            await ExecuteTransactionDisposeAsync(_transaction).ConfigureAwait(false);
-            _transaction = null;
-            _state = UowState.IdleCompleted;
-            LogTransactionCommitted(_logger, DatabaseKind);
+            await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            // Immediately record Committed (both internal _state and public LastTransactionOutcome)
+            // BEFORE transaction disposal so post-COMMIT disposal failures can never downgrade Committed
+            // or trigger LedgerDesk automatic rollback during DisposeAsync (Rev 9).
+            SetState(UowState.Committed);
         }
-        catch (SqliteException ex)
+        catch (Exception commitEx)
         {
             _connectionTainted = true;
-            _state = UowState.FaultedPendingRollback;
-            PersistenceException translated = SqliteExceptionTranslator.Translate(ex, DatabaseKind, "Commit");
-            LogTransactionFailed(_logger, DatabaseKind, "Commit", translated.SqliteErrorCode, translated.SqliteExtendedErrorCode);
-            throw translated;
+            SetState(UowState.CommitUncertain);
+            Exception translated = TranslateAndLogIfSqlite(commitEx, "Commit");
+            ExceptionDispatchInfo.Capture(translated).Throw();
+        }
+
+        // Phase B: Dispose committed transaction strictly ONCE and detach _transaction unconditionally in finally.
+        _transactionDisposeAttempted = true;
+        try
+        {
+            await ExecuteTransactionDisposeAsync(transaction).ConfigureAwait(false);
+            LogTransactionCommitted(_logger, DatabaseKind);
+        }
+        catch (Exception txDisposeEx)
+        {
+            // Preserve Committed (NEVER rewrite to CommitUncertain); mark connection tainted,
+            // isolate pool before connection disposal, and never retry transaction disposal.
+            _connectionTainted = true;
+
+            Exception primaryFailure = TranslateAndLogIfSqlite(txDisposeEx, "CommitTransactionDispose");
+            List<Exception> cleanupFailures = [];
+
+            TryIsolateTaintedPoolOnce(_connection, cleanupFailures);
+            await DisposeTaintedConnectionAsync(cleanupFailures).ConfigureAwait(false);
+
+            ThrowPrimaryWithOptionalCleanupFailures(
+                "CommitTransactionDispose",
+                "SQLite transaction disposal failed after COMMIT and additional cleanup errors occurred.",
+                primaryFailure,
+                cleanupFailures);
+        }
+        finally
+        {
+            _transaction = null;
         }
     }
 
@@ -250,7 +320,7 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
-        if (_state is not (UowState.Active or UowState.FaultedPendingRollback) || _transaction is null)
+        if (_state is not (UowState.Active or UowState.PreCommitCanceled) || _transaction is null)
         {
             return;
         }
@@ -265,14 +335,15 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
         catch (Exception rollbackEx)
         {
             _connectionTainted = true;
-            _transaction = null;
-            _state = UowState.IdleCompleted;
+            SetState(UowState.RollbackFailed);
 
             Exception primaryFailure = TranslateAndLogIfSqlite(rollbackEx, "Rollback");
             List<Exception> cleanupFailures = [];
 
-            // Path A: Rollback failed before transaction disposal -> attempt transaction disposal once,
-            // then always attempt connection disposal regardless of transaction disposal outcome.
+            // Path A: Rollback failed -> isolate tainted pool before connection disposal,
+            // attempt transaction disposal strictly once (detaching _transaction in finally),
+            // then always attempt connection disposal regardless of prior cleanup outcomes.
+            TryIsolateTaintedPoolOnce(_connection, cleanupFailures);
             await DisposeTaintedTransactionAsync(transaction, cleanupFailures).ConfigureAwait(false);
             await DisposeTaintedConnectionAsync(cleanupFailures).ConfigureAwait(false);
 
@@ -283,9 +354,10 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
                 cleanupFailures);
         }
 
-        // Phase B: Rollback succeeded; clear transaction state and dispose transaction strictly once.
-        _transaction = null;
-        _state = UowState.IdleCompleted;
+        // Phase B: Rollback succeeded -> immediately record RolledBack BEFORE transaction disposal,
+        // mark disposal attempted, and detach _transaction unconditionally in finally (Rev 9).
+        SetState(UowState.RolledBack);
+        _transactionDisposeAttempted = true;
 
         try
         {
@@ -294,13 +366,14 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
         }
         catch (Exception txDisposeEx)
         {
+            // Preserve RolledBack; mark connection tainted, isolate pool before connection disposal,
+            // and never attempt transaction disposal a second time.
             _connectionTainted = true;
 
             Exception primaryFailure = TranslateAndLogIfSqlite(txDisposeEx, "RollbackTransactionDispose");
             List<Exception> cleanupFailures = [];
 
-            // Path B: Transaction disposal already attempted and failed -> DO NOT dispose transaction
-            // a second time; proceed directly to connection cleanup and preserve both failures if needed.
+            TryIsolateTaintedPoolOnce(_connection, cleanupFailures);
             await DisposeTaintedConnectionAsync(cleanupFailures).ConfigureAwait(false);
 
             ThrowPrimaryWithOptionalCleanupFailures(
@@ -308,6 +381,10 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
                 "SQLite transaction disposal failed after rollback and connection cleanup also failed.",
                 primaryFailure,
                 cleanupFailures);
+        }
+        finally
+        {
+            _transaction = null;
         }
     }
 
@@ -321,36 +398,57 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
         UowState stateBeforeDispose = _state;
         SqliteTransaction? transaction = _transaction;
         _transaction = null;
+        bool txDisposeAlreadyAttempted = _transactionDisposeAttempted;
         SqliteConnection? connection = _connection;
         _connection = null;
 
         List<Exception> failures = [];
 
-        // Step 1: Best-effort rollback of an active/faulted transaction.
+        // Step 1 (Mechanism B): LedgerDesk automatic rollback ONLY for proven pre-COMMIT active states.
+        // Structurally unreachable for Committed, CommitAttempted, CommitUncertain, RolledBack, or RollbackFailed.
         if (transaction is not null
-            && stateBeforeDispose is UowState.Active or UowState.FaultedPendingRollback
+            && stateBeforeDispose is UowState.Active or UowState.PreCommitCanceled
             && connection is { State: ConnectionState.Open })
         {
             try
             {
                 await ExecuteTransactionRollbackAsync(transaction, CancellationToken.None).ConfigureAwait(false);
+                _lastOutcome = UnitOfWorkTransactionOutcome.RolledBack;
             }
             catch (SqliteException sqliteEx)
             {
-                if (!IsNoActiveTransactionError(sqliteEx))
+                if (IsNoActiveTransactionError(sqliteEx))
                 {
+                    _lastOutcome = UnitOfWorkTransactionOutcome.RolledBack;
+                }
+                else
+                {
+                    _connectionTainted = true;
+                    _lastOutcome = UnitOfWorkTransactionOutcome.RollbackFailed;
                     failures.Add(SqliteExceptionTranslator.Translate(sqliteEx, DatabaseKind, "DisposeRollback"));
                 }
             }
             catch (Exception ex)
             {
+                _connectionTainted = true;
+                _lastOutcome = UnitOfWorkTransactionOutcome.RollbackFailed;
                 failures.Add(ex);
             }
         }
 
-        // Step 2: Transaction disposal (always attempted when transaction is present).
-        if (transaction is not null)
+        // Step 2: If connection is already tainted (e.g., CommitUncertain, RollbackFailed, or post-COMMIT taint),
+        // perform pool isolation strictly once BEFORE transaction/connection disposal.
+        if (_connectionTainted && connection is not null)
         {
+            TryIsolateTaintedPoolOnce(connection, failures);
+        }
+
+        // Step 3 (Option P1): Dispose transaction strictly ONCE if not already attempted.
+        // On CommitUncertain, Microsoft.Data.Sqlite may execute provider-internal ROLLBACK (Mechanism C)
+        // strictly as cleanup; this never alters _lastOutcome (which remains CommitUncertain).
+        if (transaction is not null && !txDisposeAlreadyAttempted)
+        {
+            _transactionDisposeAttempted = true;
             try
             {
                 await ExecuteTransactionDisposeAsync(transaction).ConfigureAwait(false);
@@ -359,16 +457,24 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
             {
                 if (!IsNoActiveTransactionError(sqliteEx))
                 {
+                    _connectionTainted = true;
                     failures.Add(SqliteExceptionTranslator.Translate(sqliteEx, DatabaseKind, "DisposeTransaction"));
                 }
             }
             catch (Exception ex)
             {
+                _connectionTainted = true;
                 failures.Add(ex);
             }
         }
 
-        // Step 3: Connection disposal (always attempted before releasing workspace lock).
+        // Step 4: If newly tainted during Step 3, isolate pool strictly BEFORE connection disposal.
+        if (_connectionTainted && connection is not null)
+        {
+            TryIsolateTaintedPoolOnce(connection, failures);
+        }
+
+        // Step 5: Connection disposal (always attempted strictly once before releasing workspace lock).
         if (connection is not null)
         {
             try
@@ -385,10 +491,11 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
             }
         }
 
-        // Step 4: Unconditionally transition to terminal Disposed state before releasing workspace lock.
+        // Step 6: Unconditionally transition to terminal Disposed state (preserving _lastOutcome!)
+        // strictly BEFORE releasing the workspace lock.
         _state = UowState.Disposed;
 
-        // Step 5: ALWAYS release owned workspace lock strictly AFTER connection cleanup,
+        // Step 7: ALWAYS release owned workspace lock strictly AFTER connection cleanup,
         // strictly once (guarded by _disposed), never swallowing release failure.
         if (_ownsLockHandle && _workspaceLockHandle is not null)
         {
@@ -413,6 +520,90 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
             throw new AggregateException(
                 "One or more failures occurred while disposing the SQLite unit of work.",
                 failures);
+        }
+    }
+
+    private void SetState(UowState nextState)
+    {
+        _state = nextState;
+        _lastOutcome = nextState switch
+        {
+            UowState.NotStarted => UnitOfWorkTransactionOutcome.NotStarted,
+            UowState.Active => UnitOfWorkTransactionOutcome.Active,
+            UowState.PreCommitCanceled => UnitOfWorkTransactionOutcome.PreCommitCanceled,
+            UowState.CommitAttempted => UnitOfWorkTransactionOutcome.CommitAttempted,
+            UowState.Committed => UnitOfWorkTransactionOutcome.Committed,
+            UowState.CommitUncertain => UnitOfWorkTransactionOutcome.CommitUncertain,
+            UowState.RolledBack => UnitOfWorkTransactionOutcome.RolledBack,
+            UowState.RollbackFailed => UnitOfWorkTransactionOutcome.RollbackFailed,
+            UowState.Disposed => _lastOutcome,
+            _ => _lastOutcome
+        };
+    }
+
+    private void TryIsolateTaintedPoolOnce(SqliteConnection? connection, List<Exception> cleanupFailures)
+    {
+        if (_poolClearAttempted || connection is null)
+        {
+            return;
+        }
+
+        _poolClearAttempted = true;
+
+        // DEC-P101A-06.2 Option Pool-C + Pool-A fallback:
+        // Factory-created write connections use Pooling=false (no pool reuse possible, 0 ClearPool calls).
+        // When a custom ISqliteConnectionFactory returns a pooled connection, execute strictly ONE
+        // underlying SqliteConnection.ClearPool(connection) on the active connection's owning pool mode.
+        if (!IsConnectionPooled(connection))
+        {
+            _lastPoolClearOutcome = PoolClearOutcome.PoolClearNotRequired;
+            return;
+        }
+
+        try
+        {
+            if (_cleanupHooks?.ClearConnectionPool is not null)
+            {
+                _cleanupHooks.ClearConnectionPool(connection);
+            }
+            else
+            {
+                SqliteConnection.ClearPool(connection);
+            }
+
+            _lastPoolClearOutcome = PoolClearOutcome.PoolClearSucceeded;
+        }
+        catch (SqliteException sqliteEx)
+        {
+            _lastPoolClearOutcome = PoolClearOutcome.PoolClearFailed;
+            PersistenceException translated = SqliteExceptionTranslator.Translate(sqliteEx, DatabaseKind, "PoolClear");
+            LogPoolClearFailed(_logger, DatabaseKind, _lastPoolClearOutcome, translated.GetType().Name, translated.HResult);
+            cleanupFailures.Add(translated);
+        }
+        catch (Exception ex)
+        {
+            _lastPoolClearOutcome = PoolClearOutcome.PoolClearFailed;
+            LogPoolClearFailed(_logger, DatabaseKind, _lastPoolClearOutcome, ex.GetType().Name, ex.HResult);
+            cleanupFailures.Add(ex);
+        }
+    }
+
+    private static bool IsConnectionPooled(SqliteConnection connection)
+    {
+        try
+        {
+            string connectionString = connection.ConnectionString;
+            if (string.IsNullOrWhiteSpace(connectionString))
+            {
+                return true;
+            }
+
+            SqliteConnectionStringBuilder builder = new(connectionString);
+            return builder.Pooling;
+        }
+        catch (ArgumentException)
+        {
+            return true;
         }
     }
 
@@ -450,6 +641,13 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
 
     private async ValueTask DisposeTaintedTransactionAsync(SqliteTransaction transaction, List<Exception> cleanupFailures)
     {
+        if (_transactionDisposeAttempted)
+        {
+            _transaction = null;
+            return;
+        }
+
+        _transactionDisposeAttempted = true;
         try
         {
             await ExecuteTransactionDisposeAsync(transaction).ConfigureAwait(false);
@@ -464,6 +662,10 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
         catch (Exception ex)
         {
             cleanupFailures.Add(ex);
+        }
+        finally
+        {
+            _transaction = null;
         }
     }
 
@@ -596,4 +798,15 @@ public sealed partial class SqliteUnitOfWork : IUnitOfWork, ISqliteTransactionCo
         DatabaseKind databaseKind,
         string operationName,
         int cleanupFailureCount);
+
+    [LoggerMessage(
+        EventId = 2006,
+        Level = LogLevel.Warning,
+        Message = "SQLite tainted-connection pool isolation failed. DatabaseKind={DatabaseKind}, PoolClearOutcome={PoolClearOutcome}, ExceptionType={ExceptionType}, HResult={HResult}")]
+    private static partial void LogPoolClearFailed(
+        ILogger logger,
+        DatabaseKind databaseKind,
+        PoolClearOutcome poolClearOutcome,
+        string exceptionType,
+        int hResult);
 }

@@ -323,7 +323,10 @@ public sealed class SqliteConnectionFactory : ISqliteConnectionFactory
         {
             DataSource = validatedPath,
             Mode = openMode,
-            Pooling = true,
+            // DEC-P101A-06.2 Option Pool-C: disable pooling for all factory read-write connections
+            // (both runtime ReadWrite and legacy OpenConnectionAsync ReadWriteCreate) so a tainted
+            // write connection can never be returned to Microsoft.Data.Sqlite's connection pool.
+            Pooling = false,
             ForeignKeys = true
         };
 }

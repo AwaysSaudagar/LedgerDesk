@@ -1,5 +1,6 @@
 using LedgerDesk.Application.Abstractions;
 using LedgerDesk.Application.Abstractions.Repositories;
+using LedgerDesk.Application.Abstractions.Services;
 using LedgerDesk.Application.Reporting;
 using LedgerDesk.Application.Services;
 using LedgerDesk.DataAccess.Reporting;
@@ -139,7 +140,10 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<IWithholdingTaxRuleRepository, WithholdingTaxRuleRepository>();
         services.AddTransient<IApplicationHealthReportQuery, ApplicationHealthReportQuery>();
 
-        // Application services
+        // Application services (P10.1a: TimeProvider, redaction policy, and audited company settings)
+        services.AddSingleton(TimeProvider.System);
+        services.AddSingleton(CompanySettingRedactionPolicy.CreateDefault());
+        services.AddTransient<ICompanySettingsService, CompanySettingsService>();
         services.AddTransient<IWorkspaceDiagnosticsService, WorkspaceDiagnosticsService>();
 
         // Reporting adapters (consume Application abstractions only — zero DataAccess ref)
@@ -163,7 +167,7 @@ public static class ServiceCollectionExtensions
         return services;
     }
 
-    internal static void VerifySmokeTestComposition(IServiceProvider serviceProvider)
+    public static void VerifySmokeTestComposition(IServiceProvider serviceProvider)
     {
         Guard.NotNull(serviceProvider);
 
@@ -193,6 +197,9 @@ public static class ServiceCollectionExtensions
         _ = serviceProvider.GetRequiredService<IWorkspaceRecoveryService>();
         _ = serviceProvider.GetRequiredService<ICompanyRegistryRepository>();
         _ = serviceProvider.GetRequiredService<IApplicationHealthReportQuery>();
+        _ = serviceProvider.GetRequiredService<TimeProvider>();
+        _ = serviceProvider.GetRequiredService<CompanySettingRedactionPolicy>();
+        _ = serviceProvider.GetRequiredService<ICompanySettingsService>();
         _ = serviceProvider.GetRequiredService<IWorkspaceDiagnosticsService>();
         _ = serviceProvider.GetRequiredService<IReportExportCoordinator>();
         _ = serviceProvider.GetRequiredService<DesktopStartupCoordinator>();
