@@ -143,7 +143,8 @@ public static class ServiceCollectionExtensions
         // Application services (P10.1a: TimeProvider, redaction policy, and audited company settings;
         // P10.1b: fail-closed financial year privilege policy and audited financial year service;
         // P10.1c: audited & FY-guarded document series service;
-        // P10.1d: fail-closed P3 operator recovery policy and privately wired CompanyProvisioningService)
+        // P10.1d: fail-closed P3 operator recovery policy and privately wired CompanyProvisioningService;
+        // P10.2: core General Ledger JournalPostingService)
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(CompanySettingRedactionPolicy.CreateDefault());
         services.AddTransient<ICompanySettingsService, CompanySettingsService>();
@@ -176,6 +177,7 @@ public static class ServiceCollectionExtensions
                 sp.GetRequiredService<TimeProvider>(),
                 sp.GetRequiredService<ILogger<CompanyProvisioningService>>());
         });
+        services.AddTransient<IJournalPostingService, JournalPostingService>();
         services.AddTransient<IWorkspaceDiagnosticsService, WorkspaceDiagnosticsService>();
 
         // Reporting adapters (consume Application abstractions only — zero DataAccess ref)
@@ -256,6 +258,7 @@ public static class ServiceCollectionExtensions
         }
 
         _ = serviceProvider.GetRequiredService<ICompanyProvisioningService>();
+        _ = serviceProvider.GetRequiredService<IJournalPostingService>();
         _ = serviceProvider.GetRequiredService<IWorkspaceDiagnosticsService>();
         _ = serviceProvider.GetRequiredService<IReportExportCoordinator>();
         _ = serviceProvider.GetRequiredService<DesktopStartupCoordinator>();

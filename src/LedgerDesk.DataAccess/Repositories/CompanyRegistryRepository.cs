@@ -144,6 +144,40 @@ public sealed class CompanyRegistryRepository : ICompanyRegistryRepository
             .ConfigureAwait(false);
     }
 
+    public async Task<CompanyRegistryRecord?> GetByIdAsync(
+        string companyId,
+        IWorkspaceLockHandle heldWorkspaceLock,
+        CancellationToken cancellationToken = default)
+    {
+        string validatedId = Guard.NotNullOrWhiteSpace(companyId);
+        Guard.NotNull(heldWorkspaceLock);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (_unitOfWorkFactory is null)
+        {
+            throw new InvalidOperationException(
+                "CompanyRegistryRepository held-lock GetByIdAsync requires a configured SqliteUnitOfWorkFactory so workspace-lock ownership can be verified.");
+        }
+
+        if (!_connectionFactory.RegistryDatabaseExists())
+        {
+            return null;
+        }
+
+        return await DapperRepositoryHelper.ExecuteRegistryReadOnlyWithHeldLockAsync(
+                _unitOfWorkFactory,
+                heldWorkspaceLock,
+                "CompanyRegistry.GetById",
+                (conn, ct) => DapperRepositoryHelper.QuerySingleOrDefaultAsync<CompanyRegistryRecord>(
+                    conn,
+                    transaction: null,
+                    SelectByIdSql,
+                    new { CompanyId = validatedId },
+                    ct),
+                cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<CompanyRegistryRecord>> ListReadyCompaniesAsync(
         bool includeInactive = false,
         CancellationToken cancellationToken = default)

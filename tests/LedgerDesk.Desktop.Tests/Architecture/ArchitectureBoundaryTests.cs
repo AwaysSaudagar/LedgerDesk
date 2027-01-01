@@ -556,6 +556,117 @@ public sealed class ArchitectureBoundaryTests
         Assert.DoesNotContain(publicProvisioningMethods, static name => name.Contains("Reactivate", StringComparison.OrdinalIgnoreCase));
     }
 
+    /// <summary>
+    /// Enforces <c>P10.2</c> (<c>ACCT-FIFO-SPEC-7.5.2 §2.1 Rule 1</c>) across ALL seven production assemblies
+    /// with zero namespace filtering and an exact <see cref="Type"/>-identity allowlist restricting direct
+    /// dependencies on <see cref="IJournalEntryRepository"/> and <see cref="JournalEntryRepository"/> strictly
+    /// to <c>[IJournalEntryRepository, JournalEntryRepository, ServiceCollectionExtensions, JournalPostingService]</c>.
+    /// </summary>
+    [Fact]
+    public void ARCH_TEST_10_AllProductionAssemblies_RestrictJournalEntryRepositoryDependenciesToExactAllowlist()
+    {
+        Assembly[] allProductionAssemblies =
+        [
+            DomainAssembly,
+            CalculationsAssembly,
+            ApplicationAssembly,
+            PersistenceAssembly,
+            DataAccessAssembly,
+            ReportingAssembly,
+            DesktopAssembly
+        ];
+
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(IJournalEntryRepository),
+            typeof(JournalEntryRepository),
+            typeof(ServiceCollectionExtensions),
+            typeof(JournalPostingService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(IJournalEntryRepository),
+            typeof(JournalEntryRepository)
+        ];
+
+        List<string> violations = [];
+        int totalTypesScanned = 0;
+
+        foreach (Assembly assembly in allProductionAssemblies)
+        {
+            Type[] assemblyTypes = assembly.GetTypes();
+            Assert.NotEmpty(assemblyTypes);
+
+            foreach (Type type in assemblyTypes)
+            {
+                totalTypesScanned++;
+                if (IsTypeAllowedToReferenceFinancialYearRepository(type, exactAllowedTopLevelTypes))
+                {
+                    continue;
+                }
+
+                InspectTypeForExactTargetDependencies(type, guardedTargetTypes, violations);
+            }
+        }
+
+        Assert.True(totalTypesScanned > 0);
+        Assert.True(
+            violations.Count == 0,
+            $"ARCH-TEST-10 (P10.2) violation(s) — unauthorized production dependency on IJournalEntryRepository/JournalEntryRepository:{Environment.NewLine}{string.Join(Environment.NewLine, violations)}");
+    }
+
+    [Fact]
+    public void ARCH_TEST_10_StaticDependencyScanner_DetectsSyntheticJournalEntryViolationsAcrossInspectedMetadataShapes()
+    {
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(IJournalEntryRepository),
+            typeof(JournalEntryRepository),
+            typeof(ServiceCollectionExtensions),
+            typeof(JournalPostingService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(IJournalEntryRepository),
+            typeof(JournalEntryRepository)
+        ];
+
+        Type[] violatingSyntheticTypes =
+        [
+            typeof(SyntheticJournalCtorParamViolation),
+            typeof(SyntheticJournalFieldViolation),
+            typeof(SyntheticJournalPropertyViolation),
+            typeof(SyntheticJournalMethodParamViolation),
+            typeof(SyntheticJournalReturnTypeViolation),
+            typeof(SyntheticJournalGenericWrapperViolation),
+            typeof(SyntheticJournalConcreteRepositoryViolation),
+            typeof(SyntheticJournalBaseTypeViolation),
+            typeof(SyntheticJournalEventViolation)
+        ];
+
+        foreach (Type violatingType in violatingSyntheticTypes)
+        {
+            Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(violatingType, exactAllowedTopLevelTypes));
+            List<string> violations = [];
+            InspectTypeForExactTargetDependencies(violatingType, guardedTargetTypes, violations);
+            Assert.NotEmpty(violations);
+        }
+
+        List<string> cleanViolations = [];
+        InspectTypeForExactTargetDependencies(typeof(SyntheticCleanType), guardedTargetTypes, cleanViolations);
+        Assert.Empty(cleanViolations);
+
+        Type? jrnServiceCompilerNested = typeof(JournalPostingService)
+            .GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(static t => t.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false));
+        Assert.NotNull(jrnServiceCompilerNested);
+        Assert.True(IsTypeAllowedToReferenceFinancialYearRepository(jrnServiceCompilerNested, exactAllowedTopLevelTypes));
+
+        Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(typeof(SyntheticNonAllowedNested), exactAllowedTopLevelTypes));
+    }
+
     [Fact]
     public void ProjectReferenceGraph_IsStrictlyAcyclicAndMatchesAuthoritativeMatrix()
     {
@@ -1072,6 +1183,53 @@ public sealed class ArchitectureBoundaryTests
     {
         public event Action<IDocumentSeriesRepository>? RepositoryResolved;
         public void Raise(IDocumentSeriesRepository repo) => RepositoryResolved?.Invoke(repo);
+    }
+
+    private sealed class SyntheticJournalCtorParamViolation(IJournalEntryRepository repo)
+    {
+        public int Touch() => repo.GetHashCode();
+    }
+
+    private sealed class SyntheticJournalFieldViolation(object? raw)
+    {
+        private readonly IJournalEntryRepository? _repo = raw as IJournalEntryRepository;
+        public bool HasRepo() => _repo is not null;
+    }
+
+    private sealed class SyntheticJournalPropertyViolation
+    {
+        public IJournalEntryRepository? Repo { get; init; }
+    }
+
+    private sealed class SyntheticJournalMethodParamViolation
+    {
+        public static int Inspect(IJournalEntryRepository repo) => repo.GetHashCode();
+    }
+
+    private sealed class SyntheticJournalReturnTypeViolation
+    {
+        public static IJournalEntryRepository? Resolve() => null;
+    }
+
+    private sealed class SyntheticJournalGenericWrapperViolation
+    {
+        public Lazy<IJournalEntryRepository>? Wrapper { get; init; }
+    }
+
+    private sealed class SyntheticJournalConcreteRepositoryViolation(object? raw)
+    {
+        private readonly JournalEntryRepository? _concrete = raw as JournalEntryRepository;
+        public bool HasConcrete() => _concrete is not null;
+    }
+
+    private sealed class SyntheticJournalBaseTypeViolation : SyntheticGenericBase<IJournalEntryRepository>
+    {
+    }
+
+    private sealed class SyntheticJournalEventViolation
+    {
+        public event Action<IJournalEntryRepository>? RepositoryResolved;
+        public void Raise(IJournalEntryRepository repo) => RepositoryResolved?.Invoke(repo);
     }
 }
 

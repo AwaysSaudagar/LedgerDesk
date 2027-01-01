@@ -36,8 +36,8 @@ public sealed record DefaultDocumentSeriesDefinition(
 /// <para>
 /// <b>Schema limitation (<c>DEC-P101D-01</c>):</b> Company schema v2 (<c>accounts</c>) has no
 /// <c>is_header</c> / <c>allow_posting</c> column or SQLite trigger blocking <c>journal_lines</c> inserts
-/// referencing root class headers (<c>1000</c>–<c>5000</c>). Downstream <c>P10.2</c> (<c>AccountService</c>)
-/// and <c>P10.4</c> (<c>JournalPostingService</c>) MUST enforce <see cref="IsNonPostableHeader(AccountRecord)"/>
+/// referencing root class headers (<c>1000</c>–<c>5000</c>). Downstream <c>P10.2</c> (<c>JournalPostingService</c>)
+/// and <c>P10.3</c> (<c>AccountService</c>) MUST enforce <see cref="IsNonPostableHeader(AccountRecord)"/>
 /// so GL postings can never target non-postable headers.
 /// </para>
 /// <para>

@@ -47,6 +47,17 @@ public interface ICompanyRegistryRepository : IRepository
         string companyId,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Reads a company registry record from <c>registry.db</c> using the caller's already-held
+    /// <see cref="IWorkspaceLockHandle"/> in a strictly read-only SQLite session
+    /// (<c>DEC-P102-01</c> Option A, <c>DEC-P102-09</c> Option A).
+    /// Never acquires or releases the workspace lock.
+    /// </summary>
+    Task<CompanyRegistryRecord?> GetByIdAsync(
+        string companyId,
+        IWorkspaceLockHandle heldWorkspaceLock,
+        CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<CompanyRegistryRecord>> ListReadyCompaniesAsync(
         bool includeInactive = false,
         CancellationToken cancellationToken = default);
