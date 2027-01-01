@@ -9,7 +9,7 @@ namespace LedgerDesk.Persistence.Execution;
 /// Translates <see cref="SqliteException"/> into database-agnostic <see cref="PersistenceException"/>
 /// subclasses owned by <c>LedgerDesk.Application</c>.
 /// Restricts trigger-abort classification strictly to <c>SQLITE_CONSTRAINT_TRIGGER</c> (1811)
-/// matched against the exact 41 canonical schema trigger codes and never leaks raw SQLite messages
+/// matched against the exact 47 canonical schema trigger codes and never leaks raw SQLite messages
 /// or unvalidated trigger text into exceptions or logs.
 /// </summary>
 public static class SqliteExceptionTranslator
@@ -38,6 +38,13 @@ public static class SqliteExceptionTranslator
             // Audit & Company Identity (2)
             "AUDIT_IMMUTABLE",
             "COMPANY_IDENTITY_IMMUTABLE",
+            // Company Provisioning State Registry v2 (6)
+            "COMPANY_DIRECT_READY_INSERT_FORBIDDEN",
+            "COMPANY_PROVISIONING_INPLACE_UPDATE_FORBIDDEN",
+            "COMPANY_PROVISIONING_INVALID_ACTIVATION",
+            "COMPANY_PROVISIONING_INVALID_INSERT",
+            "COMPANY_PROVISIONING_OPERATION_FORBIDDEN",
+            "COMPANY_PROVISIONING_STATE_IMMUTABLE",
             // Document Lifecycle (3)
             "DOC_IMMUTABLE",
             "DOC_INSERT_DRAFT_ONLY",
@@ -85,7 +92,7 @@ public static class SqliteExceptionTranslator
         StringComparer.Ordinal);
 
     /// <summary>
-    /// Authoritative 41-code set of canonical <c>RAISE(ABORT, '&lt;CODE&gt;: ...')</c> trigger codes
+    /// Authoritative 47-code set of canonical <c>RAISE(ABORT, '&lt;CODE&gt;: ...')</c> trigger codes
     /// defined in <c>docs/database/registry-schema.sql</c> and <c>docs/database/company-schema.sql</c>.
     /// </summary>
     public static IReadOnlySet<string> CanonicalTriggerCodes => CanonicalTriggerCodeSet;
@@ -196,7 +203,7 @@ public static class SqliteExceptionTranslator
     }
 
     /// <summary>
-    /// Extracts a trigger code ONLY if it matches one of the exact 41 canonical schema trigger codes.
+    /// Extracts a trigger code ONLY if it matches one of the exact 47 canonical schema trigger codes.
     /// Any unrecognized or arbitrary trigger text returns <c>null</c>.
     /// </summary>
     internal static string? ExtractCanonicalTriggerCode(string? rawSqliteMessage)

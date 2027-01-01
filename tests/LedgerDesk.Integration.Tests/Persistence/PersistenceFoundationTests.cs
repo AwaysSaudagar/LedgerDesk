@@ -1052,13 +1052,201 @@ public sealed partial class PersistenceFoundationTests
             extractedCodes.Add(match.Groups[1].Value);
         }
 
-        Assert.Equal(41, extractedCodes.Count);
-        Assert.Equal(41, SqliteExceptionTranslator.CanonicalTriggerCodes.Count);
+        Assert.Equal(47, extractedCodes.Count);
+        Assert.Equal(47, SqliteExceptionTranslator.CanonicalTriggerCodes.Count);
         Assert.True(
             SqliteExceptionTranslator.CanonicalTriggerCodes.SetEquals(extractedCodes),
             $"CanonicalTriggerCodes drifted from authoritative SQL schemas. " +
             $"Missing: [{string.Join(", ", extractedCodes.Except(SqliteExceptionTranslator.CanonicalTriggerCodes))}]; " +
             $"Extra: [{string.Join(", ", SqliteExceptionTranslator.CanonicalTriggerCodes.Except(extractedCodes))}].");
+
+        // Also verify all 6 trigger codes declared in built-in Registry migration 0002_CompanyProvisioningState.sql
+        // are represented in the canonical allowlist.
+        MigrationScriptDefinition registryMigration0002 = Assert.Single(
+            MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry),
+            static m => m.Version == 2 && string.Equals(m.Name, "0002_CompanyProvisioningState", StringComparison.Ordinal));
+
+        HashSet<string> migration0002Codes = new(StringComparer.Ordinal);
+        foreach (Match match in RaiseAbortCodeRegex().Matches(registryMigration0002.NormalizedSql))
+        {
+            migration0002Codes.Add(match.Groups[1].Value);
+        }
+
+        Assert.Equal(6, migration0002Codes.Count);
+        Assert.True(
+            migration0002Codes.IsSubsetOf(SqliteExceptionTranslator.CanonicalTriggerCodes),
+            $"Built-in Registry migration 0002 trigger codes missing from CanonicalTriggerCodes: " +
+            $"[{string.Join(", ", migration0002Codes.Except(SqliteExceptionTranslator.CanonicalTriggerCodes))}].");
+    }
+
+    [Fact]
+    public async Task SqliteExceptionTranslator_TranslatesAllSixRegistryV2ProvisioningTriggerCodes_WithSanitizedMetadata()
+    {
+        const string provCompanyId = "11111111-1111-4111-8111-111111111111";
+        const string readyCompanyId = "22222222-2222-4222-8222-222222222222";
+        const string directReadyCompanyId = "33333333-3333-4333-8333-333333333333";
+        const string invalidProvCompanyId = "44444444-4444-4444-8444-444444444444";
+        const string blockedBackupOpUuid = "55555555-5555-4555-8555-555555555555";
+        const string sentinelPayload = "SENSITIVE_TRIGGER_PROBE_PAN_ABCDE1234F";
+
+        using PersistenceTestHarness harness = new();
+        await harness.MigrationRunner.MigrateRegistryAsync();
+
+        await using IUnitOfWork regUow = await harness.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync();
+        ISqliteTransactionContext ctx = SqliteTransactionContextAccessor.GetRequiredContext(regUow);
+        await regUow.BeginImmediateAsync();
+
+        // Seed two valid baseline rows via Path 2A so every probe passes CHECK/UNIQUE/FK and reaches its target trigger:
+        // 1. provCompanyId remains in Provisioning (is_active = 0, last_opened_at IS NULL).
+        await harness.Executor.ExecuteNonQueryAsync(
+            ctx,
+            "SeedBaselineProvisioningCompany",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, last_opened_at, created_at, updated_at) " +
+            "VALUES ($id, 'Baseline Provisioning Co', $path, 'Provisioning', 0, NULL, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = provCompanyId,
+                ["$path"] = $"Companies/{provCompanyId}/company.db"
+            });
+
+        // 2. readyCompanyId transitions cleanly Provisioning -> Ready (is_active = 1, last_opened_at IS NULL).
+        await harness.Executor.ExecuteNonQueryAsync(
+            ctx,
+            "SeedBaselineReadyCompanyInsert",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, last_opened_at, created_at, updated_at) " +
+            "VALUES ($id, 'Baseline Ready Co', $path, 'Provisioning', 0, NULL, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = readyCompanyId,
+                ["$path"] = $"Companies/{readyCompanyId}/company.db"
+            });
+        await harness.Executor.ExecuteNonQueryAsync(
+            ctx,
+            "SeedBaselineReadyCompanyActivate",
+            "UPDATE companies SET provisioning_state = 'Ready', is_active = 1, updated_at = '2026-04-01T00:00:01Z' WHERE company_id = $id;",
+            new Dictionary<string, object?>
+            {
+                ["$id"] = readyCompanyId
+            });
+
+        static void AssertSanitizedRegistryV2TriggerException(
+            PersistenceConstraintViolationException ex,
+            string expectedTriggerCode,
+            string forbiddenRawDetailFragment)
+        {
+            Assert.Equal(ConstraintViolationKind.TriggerAbort, ex.ViolationKind);
+            Assert.Equal(19, ex.SqliteErrorCode);
+            Assert.Equal(1811, ex.SqliteExtendedErrorCode);
+            Assert.Equal(expectedTriggerCode, ex.TriggerCode);
+            Assert.Null(ex.InnerException);
+            Assert.Contains(expectedTriggerCode, ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(forbiddenRawDetailFragment, ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(sentinelPayload, ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(sentinelPayload, ex.ToString(), StringComparison.Ordinal);
+        }
+
+        // 1. COMPANY_PROVISIONING_INVALID_INSERT (Provisioning row with is_active = 1)
+        PersistenceConstraintViolationException invalidInsertEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "TriggerCompanyProvisioningInvalidInsert",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, last_opened_at, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, 'Provisioning', 1, NULL, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = invalidProvCompanyId,
+                    ["$name"] = sentinelPayload,
+                    ["$path"] = $"Companies/{invalidProvCompanyId}/company.db"
+                }));
+        AssertSanitizedRegistryV2TriggerException(
+            invalidInsertEx,
+            "COMPANY_PROVISIONING_INVALID_INSERT",
+            "Provisioning company rows must have");
+
+        // 2. COMPANY_DIRECT_READY_INSERT_FORBIDDEN (Ready row without active Restore in TargetReplaced)
+        PersistenceConstraintViolationException directReadyEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "TriggerCompanyDirectReadyInsertForbidden",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, last_opened_at, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, 'Ready', 1, NULL, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = directReadyCompanyId,
+                    ["$name"] = sentinelPayload,
+                    ["$path"] = $"Companies/{directReadyCompanyId}/company.db"
+                }));
+        AssertSanitizedRegistryV2TriggerException(
+            directReadyEx,
+            "COMPANY_DIRECT_READY_INSERT_FORBIDDEN",
+            "Direct Ready company insert is permitted");
+
+        // 3. COMPANY_PROVISIONING_STATE_IMMUTABLE (Ready -> Provisioning revert)
+        PersistenceConstraintViolationException stateImmutableEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "TriggerCompanyProvisioningStateImmutable",
+                "UPDATE companies SET provisioning_state = 'Provisioning', is_active = 0, updated_at = '2026-04-01T00:00:02Z' WHERE company_id = $id;",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = readyCompanyId
+                }));
+        AssertSanitizedRegistryV2TriggerException(
+            stateImmutableEx,
+            "COMPANY_PROVISIONING_STATE_IMMUTABLE",
+            "Ready companies cannot revert");
+
+        // 4. COMPANY_PROVISIONING_INPLACE_UPDATE_FORBIDDEN (Provisioning -> Provisioning mutation)
+        PersistenceConstraintViolationException inPlaceUpdateEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "TriggerCompanyProvisioningInPlaceUpdateForbidden",
+                "UPDATE companies SET company_name = $name, updated_at = '2026-04-01T00:00:02Z' WHERE company_id = $id;",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = provCompanyId,
+                    ["$name"] = sentinelPayload
+                }));
+        AssertSanitizedRegistryV2TriggerException(
+            inPlaceUpdateEx,
+            "COMPANY_PROVISIONING_INPLACE_UPDATE_FORBIDDEN",
+            "cannot be updated in place");
+
+        // 5. COMPANY_PROVISIONING_INVALID_ACTIVATION (Provisioning -> Ready with is_active = 0)
+        PersistenceConstraintViolationException invalidActivationEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "TriggerCompanyProvisioningInvalidActivation",
+                "UPDATE companies SET provisioning_state = 'Ready', is_active = 0, updated_at = '2026-04-01T00:00:02Z' WHERE company_id = $id;",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = provCompanyId
+                }));
+        AssertSanitizedRegistryV2TriggerException(
+            invalidActivationEx,
+            "COMPANY_PROVISIONING_INVALID_ACTIVATION",
+            "Provisioning -> Ready requires");
+
+        // 6. COMPANY_PROVISIONING_OPERATION_FORBIDDEN (valid Staged Backup targeting a Provisioning company)
+        PersistenceConstraintViolationException opForbiddenEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
+            () => harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "TriggerCompanyProvisioningOperationForbidden",
+                "INSERT INTO workspace_operations_log " +
+                "(operation_uuid, company_id, target_company_id, operation_type, state, archive_sha256, staging_rel_path, pre_restore_rel_path, destination_archive_path, started_at, updated_at) " +
+                "VALUES ($op, $companyId, $companyId, 'Backup', 'Staged', NULL, $staging, NULL, 'C:\\backups\\prov-blocked.abak', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                new Dictionary<string, object?>
+                {
+                    ["$op"] = blockedBackupOpUuid,
+                    ["$companyId"] = provCompanyId,
+                    ["$staging"] = $".staging/{blockedBackupOpUuid}"
+                }));
+        AssertSanitizedRegistryV2TriggerException(
+            opForbiddenEx,
+            "COMPANY_PROVISIONING_OPERATION_FORBIDDEN",
+            "Backup and Restore operations cannot target");
+
+        await regUow.RollbackAsync();
     }
 
     [Fact]

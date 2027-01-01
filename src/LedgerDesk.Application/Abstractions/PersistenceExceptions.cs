@@ -78,7 +78,7 @@ public sealed class PersistenceConstraintViolationException : PersistenceExcepti
     public ConstraintViolationKind ViolationKind { get; }
 
     /// <summary>
-    /// Canonical LedgerDesk schema trigger abort code (from the authoritative 41-code schema allowlist),
+    /// Canonical LedgerDesk schema trigger abort code (from the authoritative schema trigger-code allowlist),
     /// or <c>null</c> for non-trigger constraints and unrecognized trigger messages.
     /// </summary>
     public string? TriggerCode { get; }
