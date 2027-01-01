@@ -7,10 +7,10 @@ namespace LedgerDesk.Persistence.Mapping;
 
 /// <summary>
 /// Deterministic, zero-reflection, strictly case-sensitive (<see cref="StringComparer.Ordinal"/>)
-/// codec mapping all 47 persisted LedgerDesk enums (196 values across <c>company-schema.sql</c>
+/// codec mapping all 48 persisted LedgerDesk enums (198 values across <c>company-schema.sql</c>
 /// and <c>registry-schema.sql</c>) to and from their exact SQLite <c>TEXT CHECK (... IN (...))</c>
 /// wire literals (<c>DEC-P93B1-01</c>, <c>DEC-P93B3-02</c>, <c>DEC-P93C-03</c>, <c>DEC-P93C-06</c>,
-/// <c>DEC-P94-01</c>).
+/// <c>DEC-P94-01</c>, <c>DEC-P10-07</c>).
 /// </summary>
 public static class SqlEnumCodec
 {
@@ -104,7 +104,7 @@ public static class SqlEnumCodec
     private static readonly FrozenSet<Type> SupportedTypes = Maps.Keys.ToFrozenSet();
 
     /// <summary>
-    /// Exact set of the 47 approved persisted LedgerDesk enum types (45 company + 2 registry).
+    /// Exact set of the 48 approved persisted LedgerDesk enum types (45 company + 3 registry).
     /// </summary>
     public static IReadOnlySet<Type> SupportedEnumTypes => SupportedTypes;
 
@@ -568,6 +568,13 @@ public static class SqlEnumCodec
             (WorkspaceOperationState.RolledBack, "RolledBack"),
             (WorkspaceOperationState.Failed, "Failed"),
             (WorkspaceOperationState.ManualRecoveryRequired, "ManualRecoveryRequired")
+        ]);
+
+        // --- CompanyProvisioningState.cs (1 registry enum — DEC-P10-07 Option A) ---
+        Register(registry,
+        [
+            (CompanyProvisioningState.Provisioning, "Provisioning"),
+            (CompanyProvisioningState.Ready, "Ready")
         ]);
 
         return registry.ToFrozenDictionary();

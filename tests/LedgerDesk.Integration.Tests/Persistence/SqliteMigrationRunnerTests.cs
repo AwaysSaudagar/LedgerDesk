@@ -13,25 +13,31 @@ namespace LedgerDesk.Integration.Tests.Persistence;
 public sealed class SqliteMigrationRunnerTests
 {
     private const string ValidCompanyId = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+    private const string FrozenRegistry0001Sha256 = "946d80ce9ea9de2c8d4ec3718a6633eae14b25151a885e888eac434c38d78084";
     private const string FrozenCompany0001Sha256 = "9d3d62ac33ed5306a09394a1aaaec1be9baa24cb68d7cf97dbcb880fbf5203a6";
 
     [Fact]
-    public void DEC_P9_02_EmbeddedMigrations_PreserveFrozen0001Checksums_AndRegisterContiguousCompanyManifest()
+    public void DEC_P9_02_EmbeddedMigrations_PreserveFrozen0001Checksums_AndRegisterContiguousRegistryAndCompanyManifests()
     {
-        string repoRoot = LocateRepositoryRoot();
-
-        string registryDocSql = File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "registry-schema.sql"), Encoding.UTF8);
-        string expectedRegistrySql = MigrationScriptDefinition.TransformAuthoritativeSchemaDocument(registryDocSql);
-
         IReadOnlyList<MigrationScriptDefinition> registryManifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
         IReadOnlyList<MigrationScriptDefinition> companyManifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Company);
 
-        Assert.Single(registryManifest);
+        Assert.Equal(2, registryManifest.Count);
         Assert.Equal(2, companyManifest.Count);
 
-        Assert.Equal(expectedRegistrySql, registryManifest[0].NormalizedSql);
-        Assert.Equal(MigrationScriptDefinition.ComputeSha256Checksum(expectedRegistrySql), registryManifest[0].Sha256Checksum);
+        // Historical 0001_InitialRegistrySchema.sql MUST remain bit-for-bit immutable (DEC-P9-02, DEC-P10-07).
+        Assert.Equal(1, registryManifest[0].Version);
+        Assert.Equal("0001_InitialRegistrySchema", registryManifest[0].Name);
+        Assert.Equal(FrozenRegistry0001Sha256, registryManifest[0].Sha256Checksum);
         Assert.Equal(64, registryManifest[0].Sha256Checksum.Length);
+
+        // Additive 0002_CompanyProvisioningState registered contiguously (DEC-P10-07 Option A).
+        Assert.Equal(2, registryManifest[1].Version);
+        Assert.Equal("0002_CompanyProvisioningState", registryManifest[1].Name);
+        Assert.Equal(64, registryManifest[1].Sha256Checksum.Length);
+        Assert.Equal(
+            MigrationScriptDefinition.ComputeSha256Checksum(registryManifest[1].NormalizedSql),
+            registryManifest[1].Sha256Checksum);
 
         // Historical 0001_InitialCompanySchema.sql MUST remain bit-for-bit immutable (DEC-P9-02, DEC-P93B3-06).
         Assert.Equal(1, companyManifest[0].Version);
@@ -56,7 +62,7 @@ public sealed class SqliteMigrationRunnerTests
         SchemaMigrationStatus preStatus = await harness.Runner.InspectRegistrySchemaAsync();
         Assert.Equal(DatabaseKind.Registry, preStatus.DatabaseKind);
         Assert.Equal(0, preStatus.CurrentVersion);
-        Assert.Equal(1, preStatus.LatestAvailableVersion);
+        Assert.Equal(2, preStatus.LatestAvailableVersion);
         Assert.True(preStatus.HasPendingMigrations);
         Assert.Empty(preStatus.AppliedMigrations);
         Assert.False(harness.Factory.RegistryDatabaseExists());
@@ -64,15 +70,16 @@ public sealed class SqliteMigrationRunnerTests
         SchemaMigrationResult first = await harness.Runner.MigrateRegistryAsync();
         Assert.Equal(DatabaseKind.Registry, first.DatabaseKind);
         Assert.Equal(0, first.InitialVersion);
-        Assert.Equal(1, first.FinalVersion);
-        Assert.Single(first.NewlyAppliedMigrations);
+        Assert.Equal(2, first.FinalVersion);
+        Assert.Equal(2, first.NewlyAppliedMigrations.Count);
         Assert.Equal("0001_InitialRegistrySchema", first.NewlyAppliedMigrations[0].Name);
+        Assert.Equal("0002_CompanyProvisioningState", first.NewlyAppliedMigrations[1].Name);
 
-        // Verify exact Registry schema inventory: 3 tables, 6 triggers, 2 explicit indexes.
+        // Verify exact Registry v2 schema inventory: 3 tables, 9 triggers, 2 explicit indexes.
         await using (SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath))
         {
             Assert.Equal(3L, await CountSchemaObjectsAsync(ro, "table"));
-            Assert.Equal(6L, await CountSchemaObjectsAsync(ro, "trigger"));
+            Assert.Equal(9L, await CountSchemaObjectsAsync(ro, "trigger"));
             Assert.Equal(2L, await CountExplicitIndexesAsync(ro));
             Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
             Assert.Equal(0L, await CountRowsAsync(ro, "PRAGMA foreign_key_check;"));
@@ -80,8 +87,8 @@ public sealed class SqliteMigrationRunnerTests
 
         // Second run must be a pure idempotent no-op.
         SchemaMigrationResult second = await harness.Runner.MigrateRegistryAsync();
-        Assert.Equal(1, second.InitialVersion);
-        Assert.Equal(1, second.FinalVersion);
+        Assert.Equal(2, second.InitialVersion);
+        Assert.Equal(2, second.FinalVersion);
         Assert.Empty(second.NewlyAppliedMigrations);
     }
 
@@ -193,6 +200,71 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Contains("allocated_count|INTEGER|1|0", upgradedDocSeriesCols);
     }
 
+    [Fact]
+    public async Task MigrateRegistryAsync_0001To0002Upgrade_BackfillsExistingRowsAsReady_EnforcesLifecycleTriggers_AndMatchesCumulativeSchemaDoc()
+    {
+        using MigrationTestHarness harness = new();
+        IReadOnlyList<MigrationScriptDefinition> builtInRegistry = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
+        Assert.Equal(2, builtInRegistry.Count);
+
+        // Step 1: Initialize a genuine v1 registry database using only frozen 0001_InitialRegistrySchema.
+        SqliteMigrationRunner v1Runner = harness.CreateRunner(registryManifest: [builtInRegistry[0]]);
+        SchemaMigrationResult v1Result = await v1Runner.MigrateRegistryAsync();
+        Assert.Equal(1, v1Result.FinalVersion);
+
+        // Seed pre-0002 companies: one active and one inactive.
+        const string activeCompanyId = "11111111-1111-4111-8111-111111111111";
+        const string inactiveCompanyId = "22222222-2222-4222-8222-222222222222";
+        await using (SqliteConnection rw = await harness.Factory.OpenRegistryConnectionAsync())
+        {
+            await ExecuteNonQueryAsync(rw, $"""
+                INSERT INTO companies (company_id, company_name, database_path, is_active, created_at, updated_at)
+                VALUES ('{activeCompanyId}', 'Legacy Active Co', 'Companies/{activeCompanyId}/company.db', 1, '2025-04-01T00:00:00Z', '2025-04-01T00:00:00Z');
+                INSERT INTO companies (company_id, company_name, database_path, is_active, created_at, updated_at)
+                VALUES ('{inactiveCompanyId}', 'Legacy Inactive Co', 'Companies/{inactiveCompanyId}/company.db', 0, '2025-04-01T00:00:00Z', '2025-04-01T00:00:00Z');
+                """);
+        }
+
+        // Step 2: Upgrade live v1 registry to v2 using the full built-in manifest.
+        SchemaMigrationResult upgrade = await harness.Runner.MigrateRegistryAsync();
+        Assert.Equal(1, upgrade.InitialVersion);
+        Assert.Equal(2, upgrade.FinalVersion);
+        Assert.Single(upgrade.NewlyAppliedMigrations);
+        Assert.Equal("0002_CompanyProvisioningState", upgrade.NewlyAppliedMigrations[0].Name);
+
+        // Repeat upgrade must be an idempotent no-op.
+        SchemaMigrationResult repeat = await harness.Runner.MigrateRegistryAsync();
+        Assert.Equal(2, repeat.InitialVersion);
+        Assert.Equal(2, repeat.FinalVersion);
+        Assert.Empty(repeat.NewlyAppliedMigrations);
+
+        // Verify both pre-existing rows backfilled to Ready while preserving original is_active values.
+        await using SqliteConnection upgradedRo = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
+        Assert.Equal("Ready", await ExecuteScalarStringAsync(upgradedRo, $"SELECT provisioning_state FROM companies WHERE company_id = '{activeCompanyId}';"));
+        Assert.Equal(1L, await ExecuteScalarInt64Async(upgradedRo, $"SELECT is_active FROM companies WHERE company_id = '{activeCompanyId}';"));
+        Assert.Equal("Ready", await ExecuteScalarStringAsync(upgradedRo, $"SELECT provisioning_state FROM companies WHERE company_id = '{inactiveCompanyId}';"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(upgradedRo, $"SELECT is_active FROM companies WHERE company_id = '{inactiveCompanyId}';"));
+
+        // Verify structural equivalence between 0001->0002 upgraded DB and cumulative docs/database/registry-schema.sql.
+        string repoRoot = LocateRepositoryRoot();
+        string cumulativeDocSql = MigrationScriptDefinition.TransformAuthoritativeSchemaDocument(
+            File.ReadAllText(Path.Combine(repoRoot, "docs", "database", "registry-schema.sql"), Encoding.UTF8));
+
+        await using SqliteConnection referenceConn = new("Data Source=:memory:");
+        await referenceConn.OpenAsync();
+        await ExecuteNonQueryAsync(referenceConn, "PRAGMA foreign_keys = ON;");
+        await ExecuteNonQueryAsync(referenceConn, cumulativeDocSql);
+
+        Assert.Equal(await CountSchemaObjectsAsync(referenceConn, "table"), await CountSchemaObjectsAsync(upgradedRo, "table"));
+        Assert.Equal(await CountSchemaObjectsAsync(referenceConn, "trigger"), await CountSchemaObjectsAsync(upgradedRo, "trigger"));
+        Assert.Equal(await CountExplicitIndexesAsync(referenceConn), await CountExplicitIndexesAsync(upgradedRo));
+
+        HashSet<string> expectedCompaniesCols = await ReadTableColumnsAsync(referenceConn, "companies");
+        HashSet<string> upgradedCompaniesCols = await ReadTableColumnsAsync(upgradedRo, "companies");
+        Assert.True(expectedCompaniesCols.SetEquals(upgradedCompaniesCols));
+        Assert.Contains("provisioning_state|TEXT|1|'Ready'", upgradedCompaniesCols);
+    }
+
     private static async Task<HashSet<string>> ReadTableColumnsAsync(SqliteConnection conn, string tableName)
     {
         HashSet<string> columns = new(StringComparer.Ordinal);
@@ -266,14 +338,14 @@ public sealed class SqliteMigrationRunnerTests
         Assert.True(abandonedHandle.IsAbandonedRecoveryCompleted);
 
         SchemaMigrationResult migrated = await harness.Runner.MigrateRegistryAsync(abandonedHandle);
-        Assert.Equal(1, migrated.FinalVersion);
+        Assert.Equal(2, migrated.FinalVersion);
     }
 
     [Fact]
     public async Task TST_MIG_HIST_01_MissingVersion1WithVersion2Present_FailsClosedPreFlight()
     {
         using MigrationTestHarness harness = new();
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
         SqliteMigrationRunner runner = harness.CreateRunner(registryManifest: manifest);
 
         await SeedRawSchemaMigrationsAsync(
@@ -289,7 +361,7 @@ public sealed class SqliteMigrationRunnerTests
     public async Task TST_MIG_HIST_02_GapBetweenAppliedVersions_FailsClosedPreFlight()
     {
         using MigrationTestHarness harness = new();
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildThreeVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusOneRegistryManifest();
         SqliteMigrationRunner runner = harness.CreateRunner(registryManifest: manifest);
 
         await SeedRawSchemaMigrationsAsync(
@@ -308,7 +380,7 @@ public sealed class SqliteMigrationRunnerTests
     public async Task TST_MIG_HIST_03_MismatchedMigrationNameOrChecksum_FailsClosedPreFlight()
     {
         using MigrationTestHarness harness = new();
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
         SqliteMigrationRunner runner = harness.CreateRunner(registryManifest: manifest);
 
         // Case A: Valid checksum, mismatched name -> MigrationHistoryInvalidException.
@@ -373,7 +445,7 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Equal(0, absentStatus.CurrentVersion);
         SchemaMigrationResult result1 = await harness.Runner.MigrateRegistryAsync();
         Assert.Equal(0, result1.InitialVersion);
-        Assert.Equal(1, result1.FinalVersion);
+        Assert.Equal(2, result1.FinalVersion);
 
         // Case B: Existing empty database file with 0 user objects.
         using MigrationTestHarness harness2 = new();
@@ -388,7 +460,7 @@ public sealed class SqliteMigrationRunnerTests
         Assert.Equal(0, emptyStatus.CurrentVersion);
         SchemaMigrationResult result2 = await harness2.Runner.MigrateRegistryAsync();
         Assert.Equal(0, result2.InitialVersion);
-        Assert.Equal(1, result2.FinalVersion);
+        Assert.Equal(2, result2.FinalVersion);
     }
 
     [Fact]
@@ -402,10 +474,10 @@ public sealed class SqliteMigrationRunnerTests
             .. MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry),
             new MigrationScriptDefinition(
                 DatabaseKind.Registry,
-                2,
-                "0002_BrokenSql",
+                3,
+                "0003_BrokenSql",
                 """
-                CREATE TABLE v2_partial_table (id INTEGER PRIMARY KEY);
+                CREATE TABLE v3_partial_table (id INTEGER PRIMARY KEY);
                 INSERT INTO non_existent_table (id) VALUES (1);
                 """)
         ];
@@ -414,10 +486,10 @@ public sealed class SqliteMigrationRunnerTests
         await Assert.ThrowsAsync<SchemaMigrationException>(() => runner.MigrateRegistryAsync());
 
         SchemaMigrationStatus afterStatus = await harness.Runner.InspectRegistrySchemaAsync();
-        Assert.Equal(1, afterStatus.CurrentVersion);
+        Assert.Equal(2, afterStatus.CurrentVersion);
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
-        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v2_partial_table';"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v3_partial_table';"));
         Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
     }
 
@@ -434,8 +506,8 @@ public sealed class SqliteMigrationRunnerTests
             .. MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry),
             new MigrationScriptDefinition(
                 DatabaseKind.Registry,
-                2,
-                "0002_DeferredFkViolation",
+                3,
+                "0003_DeferredFkViolation",
                 """
                 CREATE TABLE fk_parent (id INTEGER PRIMARY KEY);
                 CREATE TABLE fk_child (
@@ -450,7 +522,7 @@ public sealed class SqliteMigrationRunnerTests
         await Assert.ThrowsAsync<MigrationVerificationException>(() => runner.MigrateRegistryAsync());
 
         SchemaMigrationStatus afterStatus = await harness.Runner.InspectRegistrySchemaAsync();
-        Assert.Equal(1, afterStatus.CurrentVersion);
+        Assert.Equal(2, afterStatus.CurrentVersion);
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
         Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'fk_child';"));
@@ -462,12 +534,12 @@ public sealed class SqliteMigrationRunnerTests
         using MigrationTestHarness harness = new();
         await harness.Runner.MigrateRegistryAsync();
 
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusOneRegistryManifest();
         SqliteMigrationRunner runner = harness.CreateRunner(
             registryManifest: manifest,
             faultHook: static (stage, version, _) =>
             {
-                if (stage == MigrationVerificationStage.PreCommitVerification && version == 2)
+                if (stage == MigrationVerificationStage.PreCommitVerification && version == 3)
                 {
                     throw new MigrationVerificationException("Injected pre-commit integrity failure.");
                 }
@@ -476,10 +548,10 @@ public sealed class SqliteMigrationRunnerTests
         await Assert.ThrowsAsync<MigrationVerificationException>(() => runner.MigrateRegistryAsync());
 
         SchemaMigrationStatus afterStatus = await harness.Runner.InspectRegistrySchemaAsync();
-        Assert.Equal(1, afterStatus.CurrentVersion);
+        Assert.Equal(2, afterStatus.CurrentVersion);
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
-        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v2_notes';"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v3_notes';"));
     }
 
     [Fact]
@@ -520,18 +592,18 @@ public sealed class SqliteMigrationRunnerTests
         int postCommitFaultCount = 0;
         int restoredVerificationCount = 0;
 
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusOneRegistryManifest();
         SqliteMigrationRunner runner = harness.CreateRunner(
             registryManifest: manifest,
             faultHook: (stage, version, _) =>
             {
-                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 2)
+                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 3)
                 {
                     postCommitFaultCount++;
-                    throw new MigrationVerificationException("Injected one-time v2 post-commit verification fault.");
+                    throw new MigrationVerificationException("Injected one-time v3 post-commit verification fault.");
                 }
 
-                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 2)
+                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 3)
                 {
                     restoredVerificationCount++;
                 }
@@ -542,20 +614,20 @@ public sealed class SqliteMigrationRunnerTests
 
         Assert.Equal(1, postCommitFaultCount);
         Assert.Equal(1, restoredVerificationCount); // Proves normal restored verification executed un-faulted!
-        Assert.Equal(2, ex.FailedTargetVersion);
-        Assert.Equal(1, ex.ExpectedRestoredVersion);
+        Assert.Equal(3, ex.FailedTargetVersion);
+        Assert.Equal(2, ex.ExpectedRestoredVersion);
         Assert.True(ex.RecoverySucceeded);
         Assert.False(ex.ManualRecoveryRequired);
         Assert.True(File.Exists(Path.Combine(ex.QuarantineDirectory!, "suspect.db")));
         Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-wal"));
         Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-shm"));
 
-        // Live database is cleanly restored to v1 with zero v2 objects and full integrity.
+        // Live database is cleanly restored to v2 with zero v3 objects and full integrity.
         SchemaMigrationStatus restored = await harness.Runner.InspectRegistrySchemaAsync();
-        Assert.Equal(1, restored.CurrentVersion);
+        Assert.Equal(2, restored.CurrentVersion);
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
-        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v2_notes';"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v3_notes';"));
         Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
         Assert.Equal(0L, await CountRowsAsync(ro, "PRAGMA foreign_key_check;"));
     }
@@ -564,20 +636,20 @@ public sealed class SqliteMigrationRunnerTests
     public async Task TST_MIG_FI_07_DatabaseNewerThanApplicationManifest_FailsClosedPreFlight()
     {
         using MigrationTestHarness harness = new();
-        IReadOnlyList<MigrationScriptDefinition> twoVersionManifest = BuildTwoVersionRegistryManifest();
-        SqliteMigrationRunner newerRunner = harness.CreateRunner(registryManifest: twoVersionManifest);
+        IReadOnlyList<MigrationScriptDefinition> newerManifest = BuildBuiltInPlusOneRegistryManifest();
+        SqliteMigrationRunner newerRunner = harness.CreateRunner(registryManifest: newerManifest);
 
-        // Migrate DB to v2 using a 2-version runner.
+        // Migrate DB to v3 using a 3-version runner.
         SchemaMigrationResult upgraded = await newerRunner.MigrateRegistryAsync();
-        Assert.Equal(2, upgraded.FinalVersion);
+        Assert.Equal(3, upgraded.FinalVersion);
 
-        // Older 1-version runner must reject v2 with IncompatibleSchemaVersionException.
+        // Built-in 2-version runner must reject v3 with IncompatibleSchemaVersionException.
         IncompatibleSchemaVersionException ex = await Assert.ThrowsAsync<IncompatibleSchemaVersionException>(
             () => harness.Runner.MigrateRegistryAsync());
 
         Assert.Equal(DatabaseKind.Registry, ex.DatabaseKind);
-        Assert.Equal(2, ex.DatabaseVersion);
-        Assert.Equal(1, ex.MaxSupportedVersion);
+        Assert.Equal(3, ex.DatabaseVersion);
+        Assert.Equal(2, ex.MaxSupportedVersion);
     }
 
     [Fact]
@@ -586,26 +658,26 @@ public sealed class SqliteMigrationRunnerTests
         using MigrationTestHarness harness = new();
         await harness.Runner.MigrateRegistryAsync();
 
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildThreeVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusTwoRegistryManifest();
         SqliteMigrationRunner runner = harness.CreateRunner(
             registryManifest: manifest,
             faultHook: static (stage, version, _) =>
             {
-                if (stage == MigrationVerificationStage.PreCommitVerification && version == 3)
+                if (stage == MigrationVerificationStage.PreCommitVerification && version == 4)
                 {
-                    throw new MigrationVerificationException("Injected v3 pre-commit failure.");
+                    throw new MigrationVerificationException("Injected v4 pre-commit failure.");
                 }
             });
 
         await Assert.ThrowsAsync<MigrationVerificationException>(() => runner.MigrateRegistryAsync());
 
-        // Must preserve committed v2 (NOT rewind to v1) with zero v3 objects.
+        // Must preserve committed v3 (NOT rewind to v2) with zero v4 objects.
         SchemaMigrationStatus status = await runner.InspectRegistrySchemaAsync();
-        Assert.Equal(2, status.CurrentVersion);
+        Assert.Equal(3, status.CurrentVersion);
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
-        Assert.Equal("committed-in-v2", await ExecuteScalarStringAsync(ro, "SELECT label FROM v2_notes WHERE id = 1;"));
-        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v3_tags';"));
+        Assert.Equal("committed-in-v3", await ExecuteScalarStringAsync(ro, "SELECT label FROM v3_notes WHERE id = 1;"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v4_tags';"));
         Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
     }
 
@@ -615,42 +687,42 @@ public sealed class SqliteMigrationRunnerTests
         using MigrationTestHarness harness = new();
         await harness.Runner.MigrateRegistryAsync();
 
-        int v3RestoredVerificationCount = 0;
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildThreeVersionRegistryManifest();
+        int v4RestoredVerificationCount = 0;
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusTwoRegistryManifest();
         SqliteMigrationRunner runner = harness.CreateRunner(
             registryManifest: manifest,
             faultHook: (stage, version, _) =>
             {
-                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 3)
+                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 4)
                 {
-                    throw new MigrationVerificationException("Injected one-time v3 post-commit verification failure.");
+                    throw new MigrationVerificationException("Injected one-time v4 post-commit verification failure.");
                 }
 
-                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 3)
+                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 4)
                 {
-                    v3RestoredVerificationCount++;
+                    v4RestoredVerificationCount++;
                 }
             });
 
         MigrationPostCommitVerificationException ex = await Assert.ThrowsAsync<MigrationPostCommitVerificationException>(
             () => runner.MigrateRegistryAsync());
 
-        Assert.Equal(3, ex.FailedTargetVersion);
-        Assert.Equal(2, ex.ExpectedRestoredVersion);
+        Assert.Equal(4, ex.FailedTargetVersion);
+        Assert.Equal(3, ex.ExpectedRestoredVersion);
         Assert.True(ex.RecoverySucceeded);
         Assert.False(ex.ManualRecoveryRequired);
-        Assert.Equal(1, v3RestoredVerificationCount);
+        Assert.Equal(1, v4RestoredVerificationCount);
         Assert.True(File.Exists(Path.Combine(ex.QuarantineDirectory!, "suspect.db")));
         Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-wal"));
         Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-shm"));
 
-        // Must restore verified v2 snapshot (preserving committed v2 data; never rewinding to v1).
+        // Must restore verified v3 snapshot (preserving committed v3 data; never rewinding to v2).
         SchemaMigrationStatus status = await runner.InspectRegistrySchemaAsync();
-        Assert.Equal(2, status.CurrentVersion);
+        Assert.Equal(3, status.CurrentVersion);
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
-        Assert.Equal("committed-in-v2", await ExecuteScalarStringAsync(ro, "SELECT label FROM v2_notes WHERE id = 1;"));
-        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v3_tags';"));
+        Assert.Equal("committed-in-v3", await ExecuteScalarStringAsync(ro, "SELECT label FROM v3_notes WHERE id = 1;"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v4_tags';"));
         Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
         Assert.Equal(0L, await CountRowsAsync(ro, "PRAGMA foreign_key_check;"));
     }
@@ -661,17 +733,17 @@ public sealed class SqliteMigrationRunnerTests
         using MigrationTestHarness harness = new();
         await harness.Runner.MigrateRegistryAsync();
 
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusOneRegistryManifest();
         SqliteMigrationRunner runner = harness.CreateRunner(
             registryManifest: manifest,
             faultHook: static (stage, version, _) =>
             {
-                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 2)
+                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 3)
                 {
-                    throw new MigrationVerificationException("Injected v2 post-commit fault.");
+                    throw new MigrationVerificationException("Injected v3 post-commit fault.");
                 }
 
-                if (stage == MigrationVerificationStage.BeforeSnapshotRestoreMove && version == 2)
+                if (stage == MigrationVerificationStage.BeforeSnapshotRestoreMove && version == 3)
                 {
                     throw new IOException("Simulated disk/I/O failure during snapshot restore move.");
                 }
@@ -680,8 +752,8 @@ public sealed class SqliteMigrationRunnerTests
         MigrationPostCommitVerificationException ex = await Assert.ThrowsAsync<MigrationPostCommitVerificationException>(
             () => runner.MigrateRegistryAsync());
 
-        Assert.Equal(2, ex.FailedTargetVersion);
-        Assert.Equal(1, ex.ExpectedRestoredVersion);
+        Assert.Equal(3, ex.FailedTargetVersion);
+        Assert.Equal(2, ex.ExpectedRestoredVersion);
         Assert.False(ex.RecoverySucceeded);
         Assert.True(ex.ManualRecoveryRequired);
         Assert.False(string.IsNullOrWhiteSpace(ex.QuarantineDirectory));
@@ -689,7 +761,7 @@ public sealed class SqliteMigrationRunnerTests
 
         // Both recovery artifacts MUST remain preserved intact on disk!
         Assert.True(File.Exists(Path.Combine(ex.QuarantineDirectory!, "suspect.db")));
-        Assert.True(File.Exists(Path.Combine(ex.StagingDirectory!, "pre-migrate-v1.db")));
+        Assert.True(File.Exists(Path.Combine(ex.StagingDirectory!, "pre-migrate-v2.db")));
     }
 
     [Fact]
@@ -699,14 +771,14 @@ public sealed class SqliteMigrationRunnerTests
         await harness.Runner.MigrateRegistryAsync();
 
         // 1. Pre-commit cancellation rolls back cleanly without invoking post-commit quarantine/recovery.
-        IReadOnlyList<MigrationScriptDefinition> manifest = BuildTwoVersionRegistryManifest();
+        IReadOnlyList<MigrationScriptDefinition> manifest = BuildBuiltInPlusOneRegistryManifest();
         using (CancellationTokenSource preCommitCts = new())
         {
             SqliteMigrationRunner preCommitRunner = harness.CreateRunner(
                 registryManifest: manifest,
                 faultHook: (stage, version, _) =>
                 {
-                    if (stage == MigrationVerificationStage.PreCommitVerification && version == 2)
+                    if (stage == MigrationVerificationStage.PreCommitVerification && version == 3)
                     {
                         preCommitCts.Cancel();
                     }
@@ -716,11 +788,11 @@ public sealed class SqliteMigrationRunnerTests
                 () => preCommitRunner.MigrateRegistryAsync(preCommitCts.Token));
         }
 
-        Assert.Equal(1, (await harness.Runner.InspectRegistrySchemaAsync()).CurrentVersion);
+        Assert.Equal(2, (await harness.Runner.InspectRegistrySchemaAsync()).CurrentVersion);
         Assert.False(Directory.Exists(harness.Options.QuarantineDirectory));
 
         // 2. Post-commit cancellation: COMMIT succeeds, then caller cancels during PostCommitLiveVerification.
-        //    Recovery MUST NOT be interrupted by the canceled caller token, MUST restore v1 independently,
+        //    Recovery MUST NOT be interrupted by the canceled caller token, MUST restore v2 independently,
         //    verify integrity/FKs/history, and report the original cancellation as InnerException.
         bool cancellationTriggeredAfterCommit = false;
         bool restoredVerificationRanWhileCallerTokenCanceled = false;
@@ -730,7 +802,7 @@ public sealed class SqliteMigrationRunnerTests
             registryManifest: manifest,
             faultHook: (stage, version, _) =>
             {
-                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 2)
+                if (stage == MigrationVerificationStage.PostCommitLiveVerification && version == 3)
                 {
                     cancellationTriggeredAfterCommit = true;
                     // Cancel caller token; the subsequent post-commit SQLite verification step observes
@@ -738,7 +810,7 @@ public sealed class SqliteMigrationRunnerTests
                     postCommitCts.Cancel();
                 }
 
-                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 2)
+                if (stage == MigrationVerificationStage.PostRecoveryRestoredVerification && version == 3)
                 {
                     // Proves independent recovery ran to completion even though caller's token is canceled.
                     restoredVerificationRanWhileCallerTokenCanceled = postCommitCts.IsCancellationRequested;
@@ -753,22 +825,22 @@ public sealed class SqliteMigrationRunnerTests
         Assert.True(restoredVerificationRanWhileCallerTokenCanceled);
 
         // Recovery completed cleanly and original cancellation is preserved in diagnostic context.
-        Assert.Equal(2, ex.FailedTargetVersion);
-        Assert.Equal(1, ex.ExpectedRestoredVersion);
+        Assert.Equal(3, ex.FailedTargetVersion);
+        Assert.Equal(2, ex.ExpectedRestoredVersion);
         Assert.True(ex.RecoverySucceeded);
         Assert.False(ex.ManualRecoveryRequired);
         Assert.IsAssignableFrom<OperationCanceledException>(ex.InnerException);
         Assert.False(string.IsNullOrWhiteSpace(ex.QuarantineDirectory));
         Assert.True(File.Exists(Path.Combine(ex.QuarantineDirectory!, "suspect.db")));
 
-        // Live database is available, clean, and verified at restored version 1 with zero v2 objects.
+        // Live database is available, clean, and verified at restored version 2 with zero v3 objects.
         SchemaMigrationStatus restoredStatus = await harness.Runner.InspectRegistrySchemaAsync();
-        Assert.Equal(1, restoredStatus.CurrentVersion);
+        Assert.Equal(2, restoredStatus.CurrentVersion);
         Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-wal"));
         Assert.False(File.Exists(harness.Factory.RegistryDatabasePath + "-shm"));
 
         await using SqliteConnection ro = await harness.Factory.OpenReadOnlyVerificationConnectionAsync(harness.Factory.RegistryDatabasePath);
-        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v2_notes';"));
+        Assert.Equal(0L, await ExecuteScalarInt64Async(ro, "SELECT COUNT(1) FROM sqlite_master WHERE name = 'v3_notes';"));
         Assert.Equal("ok", await ExecuteScalarStringAsync(ro, "PRAGMA integrity_check;"));
         Assert.Equal(0L, await CountRowsAsync(ro, "PRAGMA foreign_key_check;"));
     }
@@ -834,7 +906,7 @@ public sealed class SqliteMigrationRunnerTests
         Assert.True(harness.WorkspaceLock.OwnsActiveHandle(handle2));
 
         SchemaMigrationResult result = await harness.Runner.MigrateRegistryAsync(handle2);
-        Assert.Equal(1, result.FinalVersion);
+        Assert.Equal(2, result.FinalVersion);
     }
 
     [Fact]
@@ -937,35 +1009,35 @@ public sealed class SqliteMigrationRunnerTests
         return acquired;
     }
 
-    private static IReadOnlyList<MigrationScriptDefinition> BuildTwoVersionRegistryManifest() =>
+    private static IReadOnlyList<MigrationScriptDefinition> BuildBuiltInPlusOneRegistryManifest() =>
     [
         .. MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry),
         new MigrationScriptDefinition(
             DatabaseKind.Registry,
-            2,
-            "0002_AddV2Notes",
+            3,
+            "0003_AddV3Notes",
             """
-            CREATE TABLE v2_notes (
+            CREATE TABLE v3_notes (
                 id INTEGER PRIMARY KEY,
                 label TEXT NOT NULL
             );
-            INSERT INTO v2_notes (id, label) VALUES (1, 'committed-in-v2');
+            INSERT INTO v3_notes (id, label) VALUES (1, 'committed-in-v3');
             """)
     ];
 
-    private static IReadOnlyList<MigrationScriptDefinition> BuildThreeVersionRegistryManifest() =>
+    private static IReadOnlyList<MigrationScriptDefinition> BuildBuiltInPlusTwoRegistryManifest() =>
     [
-        .. BuildTwoVersionRegistryManifest(),
+        .. BuildBuiltInPlusOneRegistryManifest(),
         new MigrationScriptDefinition(
             DatabaseKind.Registry,
-            3,
-            "0003_AddV3Tags",
+            4,
+            "0004_AddV4Tags",
             """
-            CREATE TABLE v3_tags (
+            CREATE TABLE v4_tags (
                 id INTEGER PRIMARY KEY,
                 tag TEXT NOT NULL
             );
-            INSERT INTO v3_tags (id, tag) VALUES (1, 'committed-in-v3');
+            INSERT INTO v4_tags (id, tag) VALUES (1, 'committed-in-v4');
             """)
     ];
 

@@ -74,8 +74,8 @@ public sealed partial class PersistenceFoundationTests
         await using (SqliteConnection rw = await harness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync())
         {
             await ExecuteRawNonQueryAsync(rw, $"""
-                INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at)
-                VALUES ('{CompanyId}', 'WAL Visible Co', 'Companies/{CompanyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+                INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at)
+                VALUES ('{CompanyId}', 'WAL Visible Co', 'Companies/{CompanyId}/company.db', 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
                 """);
 
             await using SqliteConnection ro = await harness.ConnectionFactory.OpenRegistryReadOnlyConnectionAsync();
@@ -90,8 +90,8 @@ public sealed partial class PersistenceFoundationTests
             Assert.Equal(1L, visibleCount);
 
             SqliteException writeEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteRawNonQueryAsync(ro, $"""
-                INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at)
-                VALUES ('{CompanyId2}', 'Should Fail', 'Companies/{CompanyId2}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+                INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at)
+                VALUES ('{CompanyId2}', 'Should Fail', 'Companies/{CompanyId2}/company.db', 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
                 """));
             PersistenceException translated = SqliteExceptionTranslator.Translate(writeEx, DatabaseKind.Registry, "RoWriteProbe");
             Assert.IsType<PersistenceReadOnlyException>(translated);
@@ -198,8 +198,8 @@ public sealed partial class PersistenceFoundationTests
         await harness.Executor.ExecuteNonQueryAsync(
             ctx,
             "InsertCommittedCompany",
-            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-            "VALUES ($id, $name, $path, $created, $updated);",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+            "VALUES ($id, $name, $path, 'Provisioning', 0, $created, $updated);",
             new Dictionary<string, object?>
             {
                 ["$id"] = CompanyId,
@@ -218,8 +218,8 @@ public sealed partial class PersistenceFoundationTests
         await harness.Executor.ExecuteNonQueryAsync(
             ctx,
             "InsertRolledBackCompany",
-            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-            "VALUES ($id, $name, $path, $created, $updated);",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+            "VALUES ($id, $name, $path, 'Provisioning', 0, $created, $updated);",
             new Dictionary<string, object?>
             {
                 ["$id"] = CompanyId2,
@@ -248,8 +248,8 @@ public sealed partial class PersistenceFoundationTests
             await harness.Executor.ExecuteNonQueryAsync(
                 autoCtx,
                 "InsertUncommittedCompany",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, $name, $path, $created, $updated);",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, 'Provisioning', 0, $created, $updated);",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId2,
@@ -286,8 +286,8 @@ public sealed partial class PersistenceFoundationTests
             await harness.Executor.ExecuteNonQueryAsync(
                 ctx,
                 "InsertBeforeCanceledCommit",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, $name, $path, $created, $updated);",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, 'Provisioning', 0, $created, $updated);",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId,
@@ -558,7 +558,7 @@ public sealed partial class PersistenceFoundationTests
             await using (SqliteLockedReadOnlySession postRecoveryRo = await harness.UnitOfWorkFactory.OpenRegistryReadOnlySessionAsync(abandonedHandle))
             {
                 long v = await harness.Executor.ExecuteScalarAsync<long>(postRecoveryRo, "PostRecoveryProbe", "SELECT MAX(version) FROM schema_migrations;");
-                Assert.Equal(1L, v);
+                Assert.Equal(2L, v);
             }
         }
     }
@@ -572,7 +572,7 @@ public sealed partial class PersistenceFoundationTests
             DatabaseNotReadyException ex1 = await Assert.ThrowsAsync<DatabaseNotReadyException>(
                 () => h1.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
             Assert.Equal(0, ex1.CurrentSchemaVersion);
-            Assert.Equal(1, ex1.ExpectedSchemaVersion);
+            Assert.Equal(2, ex1.ExpectedSchemaVersion);
             Assert.False(File.Exists(h1.ConnectionFactory.RegistryDatabasePath));
             await AssertLockImmediatelyAcquirableAsync(h1.WorkspaceLock);
 
@@ -610,40 +610,40 @@ public sealed partial class PersistenceFoundationTests
             await AssertLockImmediatelyAcquirableAsync(h3.WorkspaceLock);
         }
 
-        // Case 4: Pending migrations (v1 DB opened against a 2-version manifest) -> DatabaseNotReadyException, NO auto-migration.
+        // Case 4: Pending migrations (v2 DB opened against a 3-version manifest) -> DatabaseNotReadyException, NO auto-migration.
         using (PersistenceTestHarness h4 = new())
         {
             await h4.MigrationRunner.MigrateRegistryAsync();
 
             IReadOnlyList<MigrationScriptDefinition> builtIn = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
-            List<MigrationScriptDefinition> twoVersionManifest =
+            List<MigrationScriptDefinition> threeVersionManifest =
             [
-                builtIn[0],
+                .. builtIn,
                 new MigrationScriptDefinition(
                     DatabaseKind.Registry,
-                    version: 2,
-                    name: "0002_PendingRegistryMarker",
-                    rawSql: "CREATE TABLE pending_v2_marker (id INTEGER PRIMARY KEY);")
+                    version: 3,
+                    name: "0003_PendingRegistryMarker",
+                    rawSql: "CREATE TABLE pending_v3_marker (id INTEGER PRIMARY KEY);")
             ];
 
-            SqliteMigrationRunner v2Runner = new(
+            SqliteMigrationRunner v3Runner = new(
                 h4.Options,
                 h4.ConnectionFactory,
                 h4.WorkspaceLock,
-                registryManifest: twoVersionManifest,
+                registryManifest: threeVersionManifest,
                 companyManifest: null,
                 faultHook: null);
-            SqliteUnitOfWorkFactory v2Factory = new(h4.Options, h4.ConnectionFactory, h4.WorkspaceLock, v2Runner);
+            SqliteUnitOfWorkFactory v3Factory = new(h4.Options, h4.ConnectionFactory, h4.WorkspaceLock, v3Runner);
 
             DatabaseNotReadyException ex4 = await Assert.ThrowsAsync<DatabaseNotReadyException>(
-                () => v2Factory.CreateRegistryUnitOfWorkAsync());
-            Assert.Equal(1, ex4.CurrentSchemaVersion);
-            Assert.Equal(2, ex4.ExpectedSchemaVersion);
+                () => v3Factory.CreateRegistryUnitOfWorkAsync());
+            Assert.Equal(2, ex4.CurrentSchemaVersion);
+            Assert.Equal(3, ex4.ExpectedSchemaVersion);
             await AssertLockImmediatelyAcquirableAsync(h4.WorkspaceLock);
 
-            // Prove no auto-migration occurred: DB is still strictly at version 1.
+            // Prove no auto-migration occurred: DB is still strictly at version 2.
             SchemaMigrationStatus status = await h4.MigrationRunner.InspectRegistrySchemaAsync();
-            Assert.Equal(1, status.CurrentVersion);
+            Assert.Equal(2, status.CurrentVersion);
         }
 
         // Case 5: Tampered migration history checksum -> MigrationChecksumMismatchException.
@@ -671,34 +671,34 @@ public sealed partial class PersistenceFoundationTests
             await AssertLockImmediatelyAcquirableAsync(h5.WorkspaceLock);
         }
 
-        // Case 6: Future schema version (v2 DB opened against 1-version manifest) -> IncompatibleSchemaVersionException.
+        // Case 6: Future schema version (v3 DB opened against 2-version manifest) -> IncompatibleSchemaVersionException.
         using (PersistenceTestHarness h6 = new())
         {
             IReadOnlyList<MigrationScriptDefinition> builtIn = MigrationScriptDefinition.LoadBuiltInManifest(DatabaseKind.Registry);
-            List<MigrationScriptDefinition> twoVersionManifest =
+            List<MigrationScriptDefinition> threeVersionManifest =
             [
-                builtIn[0],
+                .. builtIn,
                 new MigrationScriptDefinition(
                     DatabaseKind.Registry,
-                    version: 2,
-                    name: "0002_FutureRegistryMarker",
-                    rawSql: "CREATE TABLE future_v2_marker (id INTEGER PRIMARY KEY);")
+                    version: 3,
+                    name: "0003_FutureRegistryMarker",
+                    rawSql: "CREATE TABLE future_v3_marker (id INTEGER PRIMARY KEY);")
             ];
 
-            SqliteMigrationRunner v2Runner = new(
+            SqliteMigrationRunner v3Runner = new(
                 h6.Options,
                 h6.ConnectionFactory,
                 h6.WorkspaceLock,
-                registryManifest: twoVersionManifest,
+                registryManifest: threeVersionManifest,
                 companyManifest: null,
                 faultHook: null);
-            await v2Runner.MigrateRegistryAsync();
+            await v3Runner.MigrateRegistryAsync();
 
-            // Now inspect through the standard v1 factory -> IncompatibleSchemaVersionException.
+            // Now inspect through the standard v2 factory -> IncompatibleSchemaVersionException.
             IncompatibleSchemaVersionException ex6 = await Assert.ThrowsAsync<IncompatibleSchemaVersionException>(
                 () => h6.UnitOfWorkFactory.CreateRegistryUnitOfWorkAsync());
-            Assert.Equal(2, ex6.DatabaseVersion);
-            Assert.Equal(1, ex6.MaxSupportedVersion);
+            Assert.Equal(3, ex6.DatabaseVersion);
+            Assert.Equal(2, ex6.MaxSupportedVersion);
             await AssertLockImmediatelyAcquirableAsync(h6.WorkspaceLock);
         }
 
@@ -878,8 +878,8 @@ public sealed partial class PersistenceFoundationTests
                 () => harness.Executor.ExecuteNonQueryAsync(
                     ctx,
                     "TriggerNotNull",
-                    "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                    "VALUES ($id, NULL, $path, $ts, $ts);",
+                    "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                    "VALUES ($id, NULL, $path, 'Provisioning', 0, $ts, $ts);",
                     new Dictionary<string, object?>
                     {
                         ["$id"] = CompanyId,
@@ -895,29 +895,37 @@ public sealed partial class PersistenceFoundationTests
                 () => harness.Executor.ExecuteNonQueryAsync(
                     ctx,
                     "TriggerCheck",
-                    "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                    "VALUES ('3FA85F64-5717-4562-B3FC-2C963F66AFA6', 'Bad', 'Companies/3FA85F64-5717-4562-B3FC-2C963F66AFA6/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');"));
+                    "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                    "VALUES ('3FA85F64-5717-4562-B3FC-2C963F66AFA6', 'Bad', 'Companies/3FA85F64-5717-4562-B3FC-2C963F66AFA6/company.db', 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');"));
             Assert.Equal(ConstraintViolationKind.Check, checkEx.ViolationKind);
             Assert.Null(checkEx.TriggerCode);
 
-            // Insert valid company, then violate UNIQUE / PRIMARY KEY
+            // Insert valid company via Path 2A (Provisioning -> Ready), then violate UNIQUE / PRIMARY KEY
             await harness.Executor.ExecuteNonQueryAsync(
                 ctx,
                 "InsertValidCompany",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, 'Valid Co', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, 'Valid Co', $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId,
                     ["$path"] = $"Companies/{CompanyId}/company.db"
+                });
+            await harness.Executor.ExecuteNonQueryAsync(
+                ctx,
+                "ActivateValidCompany",
+                "UPDATE companies SET provisioning_state = 'Ready', is_active = 1, updated_at = '2026-04-01T00:00:01Z' WHERE company_id = $id;",
+                new Dictionary<string, object?>
+                {
+                    ["$id"] = CompanyId
                 });
 
             PersistenceConstraintViolationException uniqueEx = await Assert.ThrowsAsync<PersistenceConstraintViolationException>(
                 () => harness.Executor.ExecuteNonQueryAsync(
                     ctx,
                     "TriggerUnique",
-                    "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                    "VALUES ($id, 'Dup Co', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                    "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                    "VALUES ($id, 'Dup Co', $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
                     new Dictionary<string, object?>
                     {
                         ["$id"] = CompanyId,
@@ -1071,8 +1079,8 @@ public sealed partial class PersistenceFoundationTests
             await harness.Executor.ExecuteNonQueryAsync(
                 ctx,
                 "InsertSanitizedTelemetryCompany",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, $name, $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId,
@@ -1084,8 +1092,8 @@ public sealed partial class PersistenceFoundationTests
             await Assert.ThrowsAsync<PersistenceConstraintViolationException>(() => harness.Executor.ExecuteNonQueryAsync(
                 ctx,
                 "DuplicateSanitizedTelemetryCompany",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, $name, $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, $name, $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId,
@@ -1828,8 +1836,8 @@ public sealed partial class PersistenceFoundationTests
         await harness.Executor.ExecuteNonQueryAsync(
             uow,
             "InsertCommittedRowT23",
-            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-            "VALUES ($id, 'Committed Co T23', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+            "VALUES ($id, 'Committed Co T23', $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
             new Dictionary<string, object?>
             {
                 ["$id"] = CompanyId,
@@ -1909,8 +1917,8 @@ public sealed partial class PersistenceFoundationTests
         await harness.Executor.ExecuteNonQueryAsync(
             uow,
             "InsertRolledBackRowT24",
-            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-            "VALUES ($id, 'RolledBack Co T24', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+            "VALUES ($id, 'RolledBack Co T24', $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
             new Dictionary<string, object?>
             {
                 ["$id"] = CompanyId,
@@ -2089,8 +2097,8 @@ public sealed partial class PersistenceFoundationTests
             await harness.Executor.ExecuteNonQueryAsync(
                 concrete,
                 "InsertT28",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, 'Healthy Co T28', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, 'Healthy Co T28', $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId,
@@ -2252,8 +2260,8 @@ public sealed partial class PersistenceFoundationTests
         SqliteTransaction tx = conn.BeginTransaction(System.Data.IsolationLevel.Unspecified, deferred: false);
         await ExecuteRawNonQueryAsync(
             conn,
-            "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-            $"VALUES ('{CompanyId}', 'Probe P2', 'Companies/{CompanyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+            "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+            $"VALUES ('{CompanyId}', 'Probe P2', 'Companies/{CompanyId}/company.db', 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
             tx);
 
         // Close connection BEFORE disposing transaction: Microsoft.Data.Sqlite 11.0.1 Close() still invokes Transaction.Dispose() -> "ROLLBACK;".
@@ -2287,8 +2295,8 @@ public sealed partial class PersistenceFoundationTests
             await harness.Executor.ExecuteNonQueryAsync(
                 concrete,
                 "InsertT33",
-                "INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at) " +
-                "VALUES ($id, 'Rollback T33', $path, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
+                "INSERT INTO companies (company_id, company_name, database_path, provisioning_state, is_active, created_at, updated_at) " +
+                "VALUES ($id, 'Rollback T33', $path, 'Provisioning', 0, '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');",
                 new Dictionary<string, object?>
                 {
                     ["$id"] = CompanyId,

@@ -36,7 +36,7 @@ public sealed class WorkspaceBackupAndRestoreTests
         Assert.True(File.Exists(defaultBackup.DestinationArchivePath));
         Assert.Equal(1, defaultBackup.Manifest.FormatVersion);
         Assert.Equal(2, defaultBackup.Manifest.CompanySchemaVersion);
-        Assert.Equal(1, defaultBackup.Manifest.RegistrySchemaVersion);
+        Assert.Equal(2, defaultBackup.Manifest.RegistrySchemaVersion);
         Assert.Equal(CompanyIdAlpha, defaultBackup.Manifest.CompanyId);
         Assert.Equal(64, defaultBackup.ArchiveSha256.Length);
         Assert.False(Directory.Exists(harness.Options.PathGuard.GetStagingOperationDirectory(defaultBackup.OperationUuid)));
@@ -886,6 +886,72 @@ public sealed class WorkspaceBackupAndRestoreTests
         return (manifest, reg, db, compressed);
     }
 
+    [Fact]
+    public async Task P101D_RestoreBackupAsync_TargetingProvisioningCompany_AbortsAtStagedWithoutMutatingCompanyOrJournal()
+    {
+        using BackupRestoreTestHarness harness = new();
+        await harness.InitializeRegistryAndCompanyAsync(CompanyIdAlpha, "Alpha Original");
+        await harness.SeedCompanyDomainDataAsync(CompanyIdAlpha, "Alpha Original", "1001", "Original Customer");
+
+        // Create a valid .abak backup while Alpha is Ready.
+        string archivePath = Path.Combine(harness.ExternalRoot, "alpha_backup.abak");
+        WorkspaceBackupResult backup = await harness.BackupService.CreateBackupAsync(CompanyIdAlpha, archivePath);
+        Assert.True(File.Exists(backup.DestinationArchivePath));
+
+        // Now set up a second isolated workspace where the SAME companyId exists in Provisioning state with an existing company.db.
+        using BackupRestoreTestHarness targetHarness = new();
+        await targetHarness.MigrationRunner.MigrateRegistryAsync();
+        await targetHarness.MigrationRunner.MigrateCompanyAsync(CompanyIdAlpha);
+        await targetHarness.SeedCompanyDomainDataAsync(CompanyIdAlpha, "In-Progress Provisioning Co", "1001", "Original Customer");
+
+        await using (SqliteConnection reg = await targetHarness.ConnectionFactory.OpenExistingRegistryWriteConnectionAsync())
+        {
+            await ExecuteNonQueryAsync(
+                reg,
+                """
+                INSERT INTO companies (
+                    company_id, company_name, database_path, provisioning_state, is_active,
+                    created_at, updated_at
+                )
+                VALUES (
+                    @CompanyId, 'In-Progress Provisioning Co', @DatabasePath, 'Provisioning', 0,
+                    @Now, @Now
+                );
+                """,
+                ("@CompanyId", CompanyIdAlpha),
+                ("@DatabasePath", $"Companies/{CompanyIdAlpha}/company.db"),
+                ("@Now", WorkspaceOperationsJournal.FormatUtcTimestamp(DateTimeOffset.UtcNow)));
+        }
+
+        string companyDbPath = targetHarness.Options.PathGuard.GetCompanyDatabasePath(CompanyIdAlpha);
+        byte[] companyDbHashBefore = SHA256.HashData(await File.ReadAllBytesAsync(companyDbPath));
+
+        // Attempting P9.4 RestoreBackupAsync over a Provisioning company MUST fail at Staged
+        // via trg_workspace_operations_log_block_provisioning_company (COMPANY_PROVISIONING_OPERATION_FORBIDDEN),
+        // clean up staging, leave zero journal rows, and leave company.db byte-for-byte intact.
+        PersistenceException ex = await Assert.ThrowsAnyAsync<PersistenceException>(
+            () => targetHarness.RestoreService.RestoreBackupAsync(
+                archivePath,
+                expectedCompanyId: CompanyIdAlpha));
+        Assert.NotNull(ex);
+
+        byte[] companyDbHashAfter = SHA256.HashData(await File.ReadAllBytesAsync(companyDbPath));
+        Assert.Equal(companyDbHashBefore, companyDbHashAfter);
+        Assert.Empty(await targetHarness.ReadAllOperationsAsync());
+
+        if (Directory.Exists(targetHarness.Options.StagingDirectory))
+        {
+            Assert.Empty(Directory.GetFileSystemEntries(targetHarness.Options.StagingDirectory));
+        }
+
+        // Also prove P9.4 CreateBackupAsync over a Provisioning company fails closed at Staged with zero journal rows.
+        string forbiddenBackupPath = Path.Combine(targetHarness.ExternalRoot, "forbidden_provisioning.abak");
+        await Assert.ThrowsAnyAsync<PersistenceException>(
+            () => targetHarness.BackupService.CreateBackupAsync(CompanyIdAlpha, forbiddenBackupPath));
+        Assert.False(File.Exists(forbiddenBackupPath));
+        Assert.Empty(await targetHarness.ReadAllOperationsAsync());
+    }
+
     private static void CreateRawThreeEntryArchive(string path, byte[] manifest, byte[] registryEntry, byte[] dbPayload)
     {
         if (File.Exists(path))
@@ -1090,15 +1156,20 @@ public sealed class WorkspaceBackupAndRestoreTests
                 """
                 INSERT INTO companies (
                     company_id, company_name, database_path,
-                    created_at, updated_at, is_active, last_opened_at
+                    created_at, updated_at, is_active, last_opened_at, provisioning_state
                 )
-                VALUES (@CompanyId, @CompanyName, @DatabasePath, @Now, @Now, 1, @Now)
+                VALUES (@CompanyId, @CompanyName, @DatabasePath, @Now, @Now, 0, NULL, 'Provisioning')
                 ON CONFLICT(company_id) DO UPDATE SET
                     company_name = excluded.company_name,
-                    database_path = excluded.database_path,
                     updated_at = excluded.updated_at,
-                    is_active = excluded.is_active,
-                    last_opened_at = excluded.last_opened_at;
+                    is_active = 1,
+                    last_opened_at = @Now;
+                UPDATE companies
+                SET provisioning_state = 'Ready', is_active = 1, updated_at = @Now
+                WHERE company_id = @CompanyId AND provisioning_state = 'Provisioning';
+                UPDATE companies
+                SET last_opened_at = @Now, updated_at = @Now
+                WHERE company_id = @CompanyId AND provisioning_state = 'Ready';
                 """,
                 ("@CompanyId", companyId),
                 ("@CompanyName", companyName),

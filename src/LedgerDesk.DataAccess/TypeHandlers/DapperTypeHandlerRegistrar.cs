@@ -6,9 +6,9 @@ namespace LedgerDesk.DataAccess.TypeHandlers;
 
 /// <summary>
 /// Thread-safe, idempotent one-time registrar binding all LedgerDesk numeric, date/timestamp,
-/// and 47 persisted enum Dapper type handlers (45 company + 2 registry;
+/// and 48 persisted enum Dapper type handlers (45 company + 3 registry;
 /// <c>DEC-P93B1-01</c>, <c>DEC-P93B1-02</c>, <c>DEC-P93B3-02</c>, <c>DEC-P93C-03</c>,
-/// <c>DEC-P93C-06</c>, <c>DEC-P94-01</c>).
+/// <c>DEC-P93C-06</c>, <c>DEC-P94-01</c>, <c>DEC-P10-07</c>).
 /// </summary>
 /// <remarks>
 /// Registration is explicit rather than driven by a <c>[ModuleInitializer]</c> so startup and tests
@@ -119,9 +119,10 @@ public static class DapperTypeHandlerRegistrar
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<DocumentSeriesResetPolicy>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<PartyRole>());
 
-            // WorkspaceBackupContracts.cs (2 registry enums — DEC-P94-01 Option A)
+            // WorkspaceBackupContracts.cs & CompanyProvisioningState.cs (3 registry enums — DEC-P94-01, DEC-P10-07)
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WorkspaceOperationType>());
             SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<WorkspaceOperationState>());
+            SqlMapper.AddTypeHandler(new SqlEnumTypeHandler<CompanyProvisioningState>());
 
             _isRegistered = true;
         }

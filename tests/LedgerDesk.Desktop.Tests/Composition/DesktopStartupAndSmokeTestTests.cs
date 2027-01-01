@@ -92,7 +92,7 @@ public sealed class DesktopStartupAndSmokeTestTests
         Assert.True(outcome.CanContinueToShell);
         Assert.True(outcome.RegistryWasInitialized);
         Assert.NotNull(outcome.RegistrySchemaStatus);
-        Assert.Equal(1, outcome.RegistrySchemaStatus!.CurrentVersion);
+        Assert.Equal(2, outcome.RegistrySchemaStatus!.CurrentVersion);
 
         // Immediately opening a Registry UoW proves startup lock was released with zero deadlock.
         IUnitOfWorkFactory uowFactory = harness.Provider.GetRequiredService<IUnitOfWorkFactory>();
@@ -187,14 +187,14 @@ public sealed class DesktopStartupAndSmokeTestTests
             await AssertDirectoryTreeUnchangedAsync(before);
         }
 
-        // Subcase 2: Incompatible future schema version (v2 > maxSupported 1).
+        // Subcase 2: Incompatible future schema version (v3 > maxSupported 2).
         using (DesktopTestHarness hFuture = new())
         {
             await hFuture.InitializeRegistryAsync();
             await ExecuteRawSqliteNonQueryAsync(
                 hFuture.Options.RegistryDatabasePath,
                 "INSERT INTO schema_migrations (version, name, sha256_checksum, app_version, applied_at) " +
-                "VALUES (2, '0002_FutureRegistry', '0000000000000000000000000000000000000000000000000000000000000000', '9.9.9', '2026-12-30T00:00:00.000Z');");
+                "VALUES (3, '0003_FutureRegistry', '0000000000000000000000000000000000000000000000000000000000000000', '9.9.9', '2026-12-30T00:00:00.000Z');");
 
             DirectoryTreeSnapshot before = await CaptureDirectoryTreeAsync(hFuture.WorkspaceRoot);
             SpyWorkspaceLock spyLock = new(hFuture.Provider.GetRequiredService<IWorkspaceLock>());
@@ -269,11 +269,11 @@ public sealed class DesktopStartupAndSmokeTestTests
 
             await InjectRegistryForeignKeyCorruptionAsync(hFk.Options.RegistryDatabasePath);
 
-            // Prove pre-flight read-only schema inspection SUCCEEDS (CurrentVersion == 1), so execution
+            // Prove pre-flight read-only schema inspection SUCCEEDS (CurrentVersion == 2), so execution
             // genuinely progresses beyond InspectRegistrySchemaAsync into WorkspaceRecoveryService.
             ISchemaMigrationRunner migrationRunner = hFk.Provider.GetRequiredService<ISchemaMigrationRunner>();
             SchemaMigrationStatus preflightStatus = await migrationRunner.InspectRegistrySchemaAsync();
-            Assert.Equal(1, preflightStatus.CurrentVersion);
+            Assert.Equal(2, preflightStatus.CurrentVersion);
 
             DirectoryTreeSnapshot before = await CaptureDirectoryTreeAsync(hFk.WorkspaceRoot);
             SpyWorkspaceLock spyLock = new(hFk.Provider.GetRequiredService<IWorkspaceLock>());
@@ -308,7 +308,7 @@ public sealed class DesktopStartupAndSmokeTestTests
             // Prove read-only schema pre-flight STILL PASSES (header, sqlite_master, and schema_migrations intact).
             ISchemaMigrationRunner migrationRunner = hBTree.Provider.GetRequiredService<ISchemaMigrationRunner>();
             SchemaMigrationStatus preflightStatus = await migrationRunner.InspectRegistrySchemaAsync();
-            Assert.Equal(1, preflightStatus.CurrentVersion);
+            Assert.Equal(2, preflightStatus.CurrentVersion);
 
             DirectoryTreeSnapshot before = await CaptureDirectoryTreeAsync(hBTree.WorkspaceRoot);
             SpyWorkspaceLock spyLock = new(hBTree.Provider.GetRequiredService<IWorkspaceLock>());
@@ -1090,8 +1090,9 @@ public sealed class DesktopStartupAndSmokeTestTests
                 string cid = Guid.NewGuid().ToString("D").ToLowerInvariant();
                 await using SqliteCommand ins = conn.CreateCommand();
                 ins.CommandText = """
-                    INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active)
-                    VALUES (@Id, @Name, 'Companies/' || @Id || '/company.db', @Ts, @Ts, 1);
+                    INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, provisioning_state)
+                    VALUES (@Id, @Name, 'Companies/' || @Id || '/company.db', @Ts, @Ts, 0, 'Provisioning');
+                    UPDATE companies SET provisioning_state = 'Ready', is_active = 1 WHERE company_id = @Id;
                     """;
                 ins.Parameters.AddWithValue("@Id", cid);
                 ins.Parameters.AddWithValue("@Name", $"Bulk Co {i:D3} {paddedPayload}");
@@ -1386,8 +1387,9 @@ public sealed class DesktopStartupAndSmokeTestTests
 
             await ExecuteRawSqliteNonQueryAsync(
                 Options.RegistryDatabasePath,
-                $"INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active) " +
-                $"VALUES ('{companyId}', '{companyName}', 'Companies/{companyId}/company.db', '{ValidTimestampUtc}', '{ValidTimestampUtc}', 1);");
+                $"INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, provisioning_state) " +
+                $"VALUES ('{companyId}', '{companyName}', 'Companies/{companyId}/company.db', '{ValidTimestampUtc}', '{ValidTimestampUtc}', 0, 'Provisioning'); " +
+                $"UPDATE companies SET provisioning_state = 'Ready', is_active = 1 WHERE company_id = '{companyId}';");
         }
 
         public void Dispose()

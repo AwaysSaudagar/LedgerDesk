@@ -272,9 +272,9 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
     }
 
     [Fact]
-    public void SqlEnumCodec_RoundTripsAll47ApprovedEnums_196Members_AndEnforcesStrictValidation()
+    public void SqlEnumCodec_RoundTripsAll48ApprovedEnums_198Members_AndEnforcesStrictValidation()
     {
-        Assert.Equal(47, SqlEnumCodec.SupportedEnumTypes.Count);
+        Assert.Equal(48, SqlEnumCodec.SupportedEnumTypes.Count);
 
         int totalVerifiedMembers = 0;
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<StockMovementType>();
@@ -324,8 +324,9 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<PartyRole>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WorkspaceOperationType>();
         totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<WorkspaceOperationState>();
+        totalVerifiedMembers += VerifyAllEnumValuesRoundTrip<CompanyProvisioningState>();
 
-        Assert.Equal(196, totalVerifiedMembers);
+        Assert.Equal(198, totalVerifiedMembers);
 
         // Explicit verification of all 8 enums whose SQLite literals differ from C# identifiers
         Assert.Equal("FIFO", SqlEnumCodec.ToSql(StockCostingMethod.Fifo));
@@ -456,7 +457,7 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
         Dictionary<string, HashSet<string>> schemaColumns = ExtractColumnLevelTextCheckInConstraints(companySql);
         Dictionary<string, HashSet<string>> registryColumns = ExtractColumnLevelTextCheckInConstraints(registrySql);
         Assert.Equal(58, schemaColumns.Count);
-        Assert.Equal(2, registryColumns.Count);
+        Assert.Equal(3, registryColumns.Count);
 
         foreach ((string key, HashSet<string> values) in registryColumns)
         {
@@ -529,11 +530,12 @@ public sealed partial class DapperTypeHandlersAndEnumCodecTests
             ("stock_adjustments.status", typeof(DocumentStatus), SqlEnumCodec.GetAllowedSqlValues<DocumentStatus>(), []),
             ("stock_adjustment_lines.costing_method", typeof(StockCostingMethod), SqlEnumCodec.GetAllowedSqlValues<StockCostingMethod>(), []),
             ("workspace_operations_log.operation_type", typeof(WorkspaceOperationType), SqlEnumCodec.GetAllowedSqlValues<WorkspaceOperationType>(), []),
-            ("workspace_operations_log.state", typeof(WorkspaceOperationState), SqlEnumCodec.GetAllowedSqlValues<WorkspaceOperationState>(), [])
+            ("workspace_operations_log.state", typeof(WorkspaceOperationState), SqlEnumCodec.GetAllowedSqlValues<WorkspaceOperationState>(), []),
+            ("companies.provisioning_state", typeof(CompanyProvisioningState), SqlEnumCodec.GetAllowedSqlValues<CompanyProvisioningState>(), [])
         ];
 
-        Assert.Equal(60, columnMappings.Length);
-        Assert.Equal(60, schemaColumns.Count);
+        Assert.Equal(61, columnMappings.Length);
+        Assert.Equal(61, schemaColumns.Count);
 
         // Verify every column in company-schema.sql is accounted for (mapped or explicitly deferred)
         HashSet<string> accountedColumns = columnMappings

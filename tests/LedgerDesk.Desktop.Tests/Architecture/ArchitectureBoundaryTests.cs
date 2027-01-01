@@ -3,7 +3,9 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Xml.Linq;
 using LedgerDesk.Application;
+using LedgerDesk.Application.Abstractions;
 using LedgerDesk.Application.Abstractions.Repositories;
+using LedgerDesk.Application.Abstractions.Services;
 using LedgerDesk.Application.Services;
 using LedgerDesk.Calculations;
 using LedgerDesk.DataAccess;
@@ -231,15 +233,16 @@ public sealed class ArchitectureBoundaryTests
             DesktopAssembly
         ];
 
-        // Exact top-level Type identity allowlist for P10.1b ONLY (DEC-P101B-07 Option A).
-        // Zero namespace exemptions; future services (such as P10.1d CompanyProvisioningService)
-        // are deliberately NOT pre-authorized.
+        // Exact top-level Type identity allowlist (DEC-P101B-07 Option A + DEC-P101D-03 Option A).
+        // Zero namespace exemptions; CompanyProvisioningService is explicitly permitted as the 5th exact type
+        // solely for atomic initial financial-year seeding inside Company Tx #2.
         HashSet<Type> exactAllowedTopLevelTypes =
         [
             typeof(IFinancialYearRepository),
             typeof(FinancialYearRepository),
             typeof(ServiceCollectionExtensions),
-            typeof(FinancialYearService)
+            typeof(FinancialYearService),
+            typeof(CompanyProvisioningService)
         ];
 
         HashSet<Type> guardedTargetTypes =
@@ -367,15 +370,16 @@ public sealed class ArchitectureBoundaryTests
             DesktopAssembly
         ];
 
-        // Exact top-level Type identity allowlist for P10.1c ONLY (DEC-P10-06 Option A).
-        // Zero namespace exemptions; future services (P10.1d CompanyProvisioningService, P10.2+ posting)
-        // are deliberately NOT pre-authorized.
+        // Exact top-level Type identity allowlist (DEC-P10-06 Option A + DEC-P101D-03 Option A).
+        // Zero namespace exemptions; CompanyProvisioningService is explicitly permitted as the 5th exact type
+        // solely for atomic initial document-series seeding inside Company Tx #2.
         HashSet<Type> exactAllowedTopLevelTypes =
         [
             typeof(IDocumentSeriesRepository),
             typeof(DocumentSeriesRepository),
             typeof(ServiceCollectionExtensions),
-            typeof(DocumentSeriesService)
+            typeof(DocumentSeriesService),
+            typeof(CompanyProvisioningService)
         ];
 
         HashSet<Type> guardedTargetTypes =
@@ -461,6 +465,95 @@ public sealed class ArchitectureBoundaryTests
         Assert.True(IsTypeAllowedToReferenceFinancialYearRepository(dsServiceCompilerNested, exactAllowedTopLevelTypes));
 
         Assert.False(IsTypeAllowedToReferenceFinancialYearRepository(typeof(SyntheticNonAllowedNested), exactAllowedTopLevelTypes));
+    }
+
+    /// <summary>
+    /// Enforces <c>DEC-P10-02</c> Option A and <c>DEC-P10-07.4</c> Option A across ALL seven production
+    /// assemblies with zero namespace filtering:
+    /// (1) restricts dependencies on internal <see cref="ICompanyProvisioningRegistryStore"/> and
+    /// <see cref="CompanyProvisioningRegistryStore"/> strictly to the exact 4-type allowlist;
+    /// (2) verifies <see cref="FailClosedOperatorRecoveryAuthorizationPolicy"/> is the SOLE concrete
+    /// production implementation of <see cref="IOperatorRecoveryAuthorizationPolicy"/>;
+    /// (3) verifies public <see cref="ICompanyRegistryRepository"/> exposes zero provisioning-transition methods;
+    /// (4) verifies <see cref="ICompanyProvisioningService"/> exposes zero post-provisioning FY/document-series
+    /// mutation methods (<c>DEC-P101D-03</c> Option A) and zero Deactivate/Reactivate methods (<c>DEC-P101D-06</c> Option B).
+    /// </summary>
+    [Fact]
+    public void ARCH_TEST_09_AllProductionAssemblies_RestrictProvisioningStoreAndEnforceFailClosedP3PolicyExclusivity()
+    {
+        Assembly[] allProductionAssemblies =
+        [
+            DomainAssembly,
+            CalculationsAssembly,
+            ApplicationAssembly,
+            PersistenceAssembly,
+            DataAccessAssembly,
+            ReportingAssembly,
+            DesktopAssembly
+        ];
+
+        HashSet<Type> exactAllowedTopLevelTypes =
+        [
+            typeof(ICompanyProvisioningRegistryStore),
+            typeof(CompanyProvisioningRegistryStore),
+            typeof(ServiceCollectionExtensions),
+            typeof(CompanyProvisioningService)
+        ];
+
+        HashSet<Type> guardedTargetTypes =
+        [
+            typeof(ICompanyProvisioningRegistryStore),
+            typeof(CompanyProvisioningRegistryStore)
+        ];
+
+        List<string> storeViolations = [];
+        List<Type> recoveryPolicyImplementations = [];
+
+        foreach (Assembly assembly in allProductionAssemblies)
+        {
+            foreach (Type type in assembly.GetTypes())
+            {
+                if (!type.IsInterface && !type.IsAbstract
+                    && typeof(IOperatorRecoveryAuthorizationPolicy).IsAssignableFrom(type))
+                {
+                    recoveryPolicyImplementations.Add(type);
+                }
+
+                if (IsTypeAllowedToReferenceFinancialYearRepository(type, exactAllowedTopLevelTypes))
+                {
+                    continue;
+                }
+
+                InspectTypeForExactTargetDependencies(type, guardedTargetTypes, storeViolations);
+            }
+        }
+
+        Assert.True(
+            storeViolations.Count == 0,
+            $"ARCH-TEST-09 (DEC-P10-02 Option A) violation(s) — unauthorized production dependency on ICompanyProvisioningRegistryStore/CompanyProvisioningRegistryStore:{Environment.NewLine}{string.Join(Environment.NewLine, storeViolations)}");
+
+        // DEC-P10-07.4 Option A: FailClosedOperatorRecoveryAuthorizationPolicy must be the SOLE production implementation.
+        Type solePolicy = Assert.Single(recoveryPolicyImplementations);
+        Assert.Equal(typeof(FailClosedOperatorRecoveryAuthorizationPolicy), solePolicy);
+
+        // Public ICompanyRegistryRepository must never expose provisioning transitions or SetActiveAsync.
+        string[] publicRegistryMethods = typeof(ICompanyRegistryRepository)
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .Select(static m => m.Name)
+            .ToArray();
+        Assert.DoesNotContain(publicRegistryMethods, static name => name.Contains("Provisioning", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(publicRegistryMethods, static name => name.Contains("MarkReady", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(publicRegistryMethods, static name => name.Contains("SetActive", StringComparison.OrdinalIgnoreCase));
+
+        // ICompanyProvisioningService must never expose post-provisioning FY/series mutations or Deactivate/Reactivate.
+        string[] publicProvisioningMethods = typeof(ICompanyProvisioningService)
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .Select(static m => m.Name)
+            .ToArray();
+        Assert.DoesNotContain(publicProvisioningMethods, static name => name.Contains("FinancialYear", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(publicProvisioningMethods, static name => name.Contains("DocumentSeries", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(publicProvisioningMethods, static name => name.Contains("Deactivate", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(publicProvisioningMethods, static name => name.Contains("Reactivate", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

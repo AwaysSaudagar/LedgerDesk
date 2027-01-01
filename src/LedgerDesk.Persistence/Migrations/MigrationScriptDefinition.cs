@@ -15,6 +15,9 @@ public sealed partial class MigrationScriptDefinition
     private const string Registry0001ResourceName =
         "LedgerDesk.Persistence.Migrations.Scripts.Registry.0001_InitialRegistrySchema.sql";
 
+    private const string Registry0002ResourceName =
+        "LedgerDesk.Persistence.Migrations.Scripts.Registry.0002_CompanyProvisioningState.sql";
+
     private const string Company0001ResourceName =
         "LedgerDesk.Persistence.Migrations.Scripts.Company.0001_InitialCompanySchema.sql";
 
@@ -121,7 +124,12 @@ public sealed partial class MigrationScriptDefinition
                     DatabaseKind.Registry,
                     version: 1,
                     name: "0001_InitialRegistrySchema",
-                    resourceName: Registry0001ResourceName)
+                    resourceName: Registry0001ResourceName),
+                LoadEmbeddedResource(
+                    DatabaseKind.Registry,
+                    version: 2,
+                    name: "0002_CompanyProvisioningState",
+                    resourceName: Registry0002ResourceName)
             ],
             DatabaseKind.Company =>
             [

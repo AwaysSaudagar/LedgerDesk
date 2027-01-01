@@ -1,10 +1,20 @@
 -- ============================================================================
--- LedgerDesk — Phase 7.5.3 Registry Database Schema (registry.db)
--- Document ID : DB-REG-7.5.3
+-- LedgerDesk — Phase 10 (P10.1d) Registry Database Schema (registry.db, Cumulative v2)
+-- Document ID : DB-REG-7.5.4
 -- Tables      : 3 (schema_migrations, companies, workspace_operations_log)
--- Triggers    : 6 (migration immutability, company ID/path immutability,
---                  workspace_operations_log insert guard, state-machine
---                  transition guard & identity freeze, append-only delete guard)
+-- Triggers    : 9 (migration immutability, company ID/path immutability,
+--                  company provisioning insert & update guards,
+--                  workspace_operations_log insert guard, provisioning op guard,
+--                  state-machine transition guard & identity freeze, append-only delete guard)
+--
+-- Phase 10 (P10.1d) Additive Migration 0002 Applied (DEC-P10-07 Option A, DEC-P10-07.3 Path 2A):
+--   - companies: Added provisioning_state ('Provisioning', 'Ready', DEFAULT 'Ready') to separate
+--     incomplete company provisioning from intentional business deactivation while keeping
+--     0001_InitialRegistrySchema.sql immutable.
+--   - Added trg_companies_provisioning_insert_guard (Path 2A restore-restricted direct Ready insert),
+--     trg_companies_provisioning_update_guard (blocks Ready -> Provisioning, blocks any in-place
+--     Provisioning mutation, and enforces Provisioning -> Ready invariants), and
+--     trg_workspace_ops_provisioning_guard (blocks Backup/Restore staging on Provisioning rows).
 --
 -- Phase 7.5.3 Corrections Applied:
 --   - BKP-13: Added destination_archive_path (mandatory & immutable for Backup)
@@ -76,8 +86,9 @@ CREATE TABLE companies (
                     CHECK (database_path = ('Companies/' || company_id || '/company.db')),
     created_at      TEXT    NOT NULL,
     updated_at      TEXT    NOT NULL,
-    is_active       INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-    last_opened_at  TEXT    NULL
+    is_active           INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    last_opened_at      TEXT    NULL,
+    provisioning_state  TEXT    NOT NULL DEFAULT 'Ready' CHECK (provisioning_state IN ('Provisioning', 'Ready'))
 );
 
 CREATE TRIGGER trg_companies_immutable_identity_update
@@ -88,6 +99,62 @@ WHEN OLD.company_id <> NEW.company_id
   OR OLD.created_at <> NEW.created_at
 BEGIN
     SELECT RAISE(ABORT, 'COMPANY_IDENTITY_IMMUTABLE: company_id, database_path, and created_at cannot be modified.');
+END;
+
+CREATE TRIGGER trg_companies_provisioning_insert_guard
+BEFORE INSERT ON companies
+FOR EACH ROW
+BEGIN
+    SELECT CASE
+        WHEN NEW.provisioning_state = 'Provisioning'
+             AND (NEW.is_active <> 0 OR NEW.last_opened_at IS NOT NULL)
+        THEN RAISE(ABORT, 'COMPANY_PROVISIONING_INVALID_INSERT: Provisioning company rows must have is_active = 0 and last_opened_at IS NULL.')
+    END;
+
+    SELECT CASE
+        WHEN NEW.provisioning_state = 'Ready'
+             AND NOT EXISTS (
+                 SELECT 1
+                 FROM workspace_operations_log
+                 WHERE target_company_id = NEW.company_id
+                   AND operation_type = 'Restore'
+                   AND state = 'TargetReplaced'
+             )
+        THEN RAISE(ABORT, 'COMPANY_DIRECT_READY_INSERT_FORBIDDEN: Direct Ready company insert is permitted only during an active Restore in TargetReplaced state.')
+    END;
+END;
+
+CREATE TRIGGER trg_companies_provisioning_update_guard
+BEFORE UPDATE ON companies
+FOR EACH ROW
+BEGIN
+    SELECT CASE
+        WHEN OLD.provisioning_state = 'Ready'
+             AND NEW.provisioning_state <> 'Ready'
+        THEN RAISE(ABORT, 'COMPANY_PROVISIONING_STATE_IMMUTABLE: Ready companies cannot revert to Provisioning.')
+    END;
+
+    SELECT CASE
+        WHEN OLD.provisioning_state = 'Provisioning'
+             AND NEW.provisioning_state = 'Provisioning'
+        THEN RAISE(ABORT, 'COMPANY_PROVISIONING_INPLACE_UPDATE_FORBIDDEN: Provisioning company rows cannot be updated in place; they may only transition to Ready.')
+    END;
+
+    SELECT CASE
+        WHEN OLD.provisioning_state = 'Provisioning'
+             AND NEW.provisioning_state = 'Ready'
+             AND (
+                 NEW.is_active <> 1
+                 OR NEW.last_opened_at IS NOT NULL
+                 OR EXISTS (
+                     SELECT 1
+                     FROM workspace_operations_log
+                     WHERE target_company_id = NEW.company_id
+                       AND state NOT IN ('Completed', 'RolledBack', 'Failed', 'ManualRecoveryRequired')
+                 )
+             )
+        THEN RAISE(ABORT, 'COMPANY_PROVISIONING_INVALID_ACTIVATION: Provisioning -> Ready requires is_active = 1, last_opened_at IS NULL, and zero active workspace operations.')
+    END;
 END;
 
 CREATE TABLE workspace_operations_log (
@@ -225,4 +292,17 @@ BEFORE DELETE ON workspace_operations_log
 FOR EACH ROW
 BEGIN
     SELECT RAISE(ABORT, 'AUDIT_IMMUTABLE: workspace_operations_log rows cannot be deleted.');
+END;
+
+CREATE TRIGGER trg_workspace_ops_provisioning_guard
+BEFORE INSERT ON workspace_operations_log
+FOR EACH ROW
+WHEN EXISTS (
+    SELECT 1
+    FROM companies
+    WHERE company_id = NEW.target_company_id
+      AND provisioning_state = 'Provisioning'
+)
+BEGIN
+    SELECT RAISE(ABORT, 'COMPANY_PROVISIONING_OPERATION_FORBIDDEN: Backup and Restore operations cannot target a company in Provisioning state.');
 END;

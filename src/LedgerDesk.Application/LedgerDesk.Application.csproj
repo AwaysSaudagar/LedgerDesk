@@ -15,5 +15,12 @@
     <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.0.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="LedgerDesk.DataAccess" />
+    <InternalsVisibleTo Include="LedgerDesk.Desktop" />
+    <InternalsVisibleTo Include="LedgerDesk.Integration.Tests" />
+    <InternalsVisibleTo Include="LedgerDesk.Desktop.Tests" />
+  </ItemGroup>
+
 </Project>
 

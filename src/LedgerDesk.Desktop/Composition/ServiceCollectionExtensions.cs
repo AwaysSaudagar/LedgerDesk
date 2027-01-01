@@ -63,7 +63,7 @@ public static class ServiceCollectionExtensions
         Guard.NotNull(workspaceOptions);
         Guard.NotNull(serilogLogger);
 
-        // Explicit idempotent registration of all numeric, date/UTC-timestamp, and 47 persisted enum Dapper handlers.
+        // Explicit idempotent registration of all numeric, date/UTC-timestamp, and 48 persisted enum Dapper handlers.
         DapperTypeHandlerRegistrar.RegisterAll();
 
         string appVersion = typeof(ServiceCollectionExtensions).Assembly.GetName().Version?.ToString() ?? "0.1.0";
@@ -142,13 +142,40 @@ public static class ServiceCollectionExtensions
 
         // Application services (P10.1a: TimeProvider, redaction policy, and audited company settings;
         // P10.1b: fail-closed financial year privilege policy and audited financial year service;
-        // P10.1c: audited & FY-guarded document series service)
+        // P10.1c: audited & FY-guarded document series service;
+        // P10.1d: fail-closed P3 operator recovery policy and privately wired CompanyProvisioningService)
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(CompanySettingRedactionPolicy.CreateDefault());
         services.AddTransient<ICompanySettingsService, CompanySettingsService>();
         services.AddSingleton<IFinancialYearPrivilegePolicy, FailClosedFinancialYearPrivilegePolicy>();
         services.AddTransient<IFinancialYearService, FinancialYearService>();
         services.AddTransient<IDocumentSeriesService, DocumentSeriesService>();
+        services.AddSingleton<IOperatorRecoveryAuthorizationPolicy, FailClosedOperatorRecoveryAuthorizationPolicy>();
+        services.AddTransient<ICompanyProvisioningService>(static sp =>
+        {
+            // DEC-P10-02 Option A: ICompanyProvisioningRegistryStore is constructed privately here
+            // and NEVER registered in IServiceCollection.
+            CompanyProvisioningRegistryStore provisioningStore = new(
+                sp.GetRequiredService<SqliteWorkspaceOptions>(),
+                sp.GetRequiredService<ISqliteConnectionFactory>(),
+                sp.GetRequiredService<SqliteUnitOfWorkFactory>());
+
+            return new CompanyProvisioningService(
+                sp.GetRequiredService<IWorkspaceLock>(),
+                sp.GetRequiredService<IWorkspaceRecoveryService>(),
+                sp.GetRequiredService<ISchemaMigrationRunner>(),
+                sp.GetRequiredService<IUnitOfWorkFactory>(),
+                sp.GetRequiredService<ICompanyRegistryRepository>(),
+                provisioningStore,
+                sp.GetRequiredService<ICompanyProfileRepository>(),
+                sp.GetRequiredService<IAccountRepository>(),
+                sp.GetRequiredService<IFinancialYearRepository>(),
+                sp.GetRequiredService<IDocumentSeriesRepository>(),
+                sp.GetRequiredService<IAuditLogRepository>(),
+                sp.GetRequiredService<IOperatorRecoveryAuthorizationPolicy>(),
+                sp.GetRequiredService<TimeProvider>(),
+                sp.GetRequiredService<ILogger<CompanyProvisioningService>>());
+        });
         services.AddTransient<IWorkspaceDiagnosticsService, WorkspaceDiagnosticsService>();
 
         // Reporting adapters (consume Application abstractions only — zero DataAccess ref)
@@ -214,6 +241,21 @@ public static class ServiceCollectionExtensions
 
         _ = serviceProvider.GetRequiredService<IFinancialYearService>();
         _ = serviceProvider.GetRequiredService<IDocumentSeriesService>();
+
+        if (serviceProvider.GetService(typeof(ICompanyProvisioningRegistryStore)) is not null)
+        {
+            throw new InvalidOperationException(
+                "Internal ICompanyProvisioningRegistryStore must never be registered in IServiceCollection (DEC-P10-02 Option A).");
+        }
+
+        IOperatorRecoveryAuthorizationPolicy recoveryPolicy = serviceProvider.GetRequiredService<IOperatorRecoveryAuthorizationPolicy>();
+        if (recoveryPolicy is not FailClosedOperatorRecoveryAuthorizationPolicy)
+        {
+            throw new InvalidOperationException(
+                "Production Desktop DI must bind IOperatorRecoveryAuthorizationPolicy exclusively to FailClosedOperatorRecoveryAuthorizationPolicy (DEC-P10-07.4 Option A).");
+        }
+
+        _ = serviceProvider.GetRequiredService<ICompanyProvisioningService>();
         _ = serviceProvider.GetRequiredService<IWorkspaceDiagnosticsService>();
         _ = serviceProvider.GetRequiredService<IReportExportCoordinator>();
         _ = serviceProvider.GetRequiredService<DesktopStartupCoordinator>();

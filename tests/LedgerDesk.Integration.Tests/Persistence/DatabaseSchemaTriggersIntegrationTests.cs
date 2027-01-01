@@ -43,11 +43,69 @@ public sealed class DatabaseSchemaTriggersIntegrationTests
             VALUES ('{CompanyId}', 'Bad Path', 'Companies/other/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
             """));
 
-        // Valid company insert + identity immutability trigger.
+        // Valid company insert via Path 2A Provisioning -> Ready lifecycle + identity immutability trigger.
         await ExecuteNonQueryAsync(conn, $"""
-            INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at)
-            VALUES ('{CompanyId}', 'Acme Trading', 'Companies/{CompanyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+            INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, provisioning_state)
+            VALUES ('{CompanyId}', 'Acme Trading', 'Companies/{CompanyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z', 0, 'Provisioning');
+            UPDATE companies
+            SET provisioning_state = 'Ready', is_active = 1, updated_at = '2026-04-01T00:00:01Z'
+            WHERE company_id = '{CompanyId}';
             """);
+
+        // Direct Ready insert without active Restore in TargetReplaced state must fail (DEC-P10-07.3 Path 2A).
+        SqliteException directReadyEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteNonQueryAsync(conn, """
+            INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, provisioning_state)
+            VALUES ('4fa85f64-5717-4562-b3fc-2c963f66afa7', 'Direct Ready Co', 'Companies/4fa85f64-5717-4562-b3fc-2c963f66afa7/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z', 1, 'Ready');
+            """));
+        Assert.Contains("COMPANY_DIRECT_READY_INSERT_FORBIDDEN", directReadyEx.Message, StringComparison.Ordinal);
+
+        // Ready -> Provisioning must be permanently blocked.
+        SqliteException revertProvEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteNonQueryAsync(
+            conn,
+            $"UPDATE companies SET provisioning_state = 'Provisioning', is_active = 0 WHERE company_id = '{CompanyId}';"));
+        Assert.Contains("COMPANY_PROVISIONING_STATE_IMMUTABLE", revertProvEx.Message, StringComparison.Ordinal);
+
+        // Rev 1 Correction 2: Provisioning row rejects direct-SQL ON CONFLICT DO UPDATE (even with is_active=0 & last_opened_at=NULL)
+        // and blocks Backup/Restore staging in workspace_operations_log.
+        const string provisioningOnlyId = "5fa85f64-5717-4562-b3fc-2c963f66afa8";
+        await ExecuteNonQueryAsync(conn, $"""
+            INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, last_opened_at, provisioning_state)
+            VALUES ('{provisioningOnlyId}', 'In Flight Co', 'Companies/{provisioningOnlyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z', 0, NULL, 'Provisioning');
+            """);
+
+        // P9.4-style default-Ready ON CONFLICT DO UPDATE over a Provisioning row is blocked immediately by BEFORE INSERT guard.
+        SqliteException defaultReadyUpsertEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteNonQueryAsync(conn, $"""
+            INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, last_opened_at)
+            VALUES ('{provisioningOnlyId}', 'Restored Co', 'Companies/{provisioningOnlyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-02T00:00:00Z', 0, NULL)
+            ON CONFLICT(company_id) DO UPDATE SET
+                company_name = excluded.company_name,
+                updated_at = excluded.updated_at,
+                is_active = excluded.is_active,
+                last_opened_at = excluded.last_opened_at;
+            """));
+        Assert.Contains("COMPANY_DIRECT_READY_INSERT_FORBIDDEN", defaultReadyUpsertEx.Message, StringComparison.Ordinal);
+
+        // Even an explicit Provisioning ON CONFLICT DO UPDATE or direct UPDATE on a Provisioning row (is_active=0, last_opened_at=NULL)
+        // is blocked by trg_companies_provisioning_transition_guard (COMPANY_PROVISIONING_INPLACE_UPDATE_FORBIDDEN).
+        SqliteException inPlaceUpsertEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteNonQueryAsync(conn, $"""
+            INSERT INTO companies (company_id, company_name, database_path, created_at, updated_at, is_active, last_opened_at, provisioning_state)
+            VALUES ('{provisioningOnlyId}', 'Restored Co', 'Companies/{provisioningOnlyId}/company.db', '2026-04-01T00:00:00Z', '2026-04-02T00:00:00Z', 0, NULL, 'Provisioning')
+            ON CONFLICT(company_id) DO UPDATE SET
+                company_name = excluded.company_name,
+                updated_at = excluded.updated_at,
+                is_active = excluded.is_active,
+                last_opened_at = excluded.last_opened_at;
+            """));
+        Assert.Contains("COMPANY_PROVISIONING_INPLACE_UPDATE_FORBIDDEN", inPlaceUpsertEx.Message, StringComparison.Ordinal);
+
+        const string blockedRestoreOp = "6fa85f64-5717-4562-b3fc-2c963f66afa9";
+        SqliteException blockedWopEx = await Assert.ThrowsAsync<SqliteException>(() => ExecuteNonQueryAsync(conn, $"""
+            INSERT INTO workspace_operations_log
+                (operation_uuid, company_id, target_company_id, operation_type, state, archive_sha256, staging_rel_path, pre_restore_rel_path, started_at, updated_at)
+            VALUES
+                ('{blockedRestoreOp}', '{provisioningOnlyId}', '{provisioningOnlyId}', 'Restore', 'Staged', '{SampleSha256}', '.staging/{blockedRestoreOp}', '.pre-restore/{blockedRestoreOp}', '2026-04-01T00:00:00Z', '2026-04-01T00:00:00Z');
+            """));
+        Assert.Contains("COMPANY_PROVISIONING_OPERATION_FORBIDDEN", blockedWopEx.Message, StringComparison.Ordinal);
 
         SqliteException idMutEx = await Assert.ThrowsAsync<SqliteException>(
             () => ExecuteNonQueryAsync(conn, $"UPDATE companies SET created_at = '2026-04-02T00:00:00Z' WHERE company_id = '{CompanyId}';"));

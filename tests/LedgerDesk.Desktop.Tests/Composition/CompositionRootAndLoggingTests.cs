@@ -568,6 +568,211 @@ public sealed class CompositionRootAndLoggingTests
         }
     }
 
+    [Fact]
+    public async Task T_P101D_01_CompositionRoot_ResolvesCompanyProvisioningService_ExclusivelyBindsFailClosedP3Policy_AndKeepsStoreInternal()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101d_di1_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            await using (ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                }))
+            {
+                // DEC-P95-05 remains enforced: direct IUnitOfWork is never registered.
+                Assert.Null(provider.GetService<IUnitOfWork>());
+
+                // DEC-P10-07.4 Option A: IOperatorRecoveryAuthorizationPolicy binds exclusively to FailClosedOperatorRecoveryAuthorizationPolicy.
+                IOperatorRecoveryAuthorizationPolicy[] policies = provider.GetServices<IOperatorRecoveryAuthorizationPolicy>().ToArray();
+                IOperatorRecoveryAuthorizationPolicy singlePolicy = Assert.Single(policies);
+                Assert.IsType<FailClosedOperatorRecoveryAuthorizationPolicy>(singlePolicy);
+                Assert.Same(singlePolicy, provider.GetRequiredService<IOperatorRecoveryAuthorizationPolicy>());
+
+                // Internal ICompanyProvisioningRegistryStore MUST NOT be exposed as a public/DI service.
+                Type? internalStoreInterface = typeof(ICompanyProvisioningService).Assembly.GetType(
+                    "LedgerDesk.Application.Abstractions.ICompanyProvisioningRegistryStore",
+                    throwOnError: false);
+                Assert.NotNull(internalStoreInterface);
+                Assert.Null(provider.GetService(internalStoreInterface!));
+
+                // ICompanyProvisioningService is transient and binds to CompanyProvisioningService.
+                ICompanyProvisioningService svc1 = provider.GetRequiredService<ICompanyProvisioningService>();
+                ICompanyProvisioningService svc2 = provider.GetRequiredService<ICompanyProvisioningService>();
+                Assert.IsType<CompanyProvisioningService>(svc1);
+                Assert.IsType<CompanyProvisioningService>(svc2);
+                Assert.NotSame(svc1, svc2);
+            }
+
+            // Synchronous disposal compatibility for WPF OnExit.
+            using ServiceProvider syncProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+            Assert.IsType<FailClosedOperatorRecoveryAuthorizationPolicy>(syncProvider.GetRequiredService<IOperatorRecoveryAuthorizationPolicy>());
+            Assert.IsType<CompanyProvisioningService>(syncProvider.GetRequiredService<ICompanyProvisioningService>());
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void T_P101D_02_CompositionRoot_VerifySmokeTestComposition_ValidatesProvisioningServiceAndExclusiveFailClosedP3Policy()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101d_di2_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            using ServiceProvider validProvider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+
+            LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(validProvider);
+
+            // Missing ICompanyProvisioningService must fail smoke verification cleanly.
+            ServiceCollection missingProvisioning = new();
+            missingProvisioning.AddLedgerDeskDesktop(options, serilogLogger);
+            ServiceDescriptor? provDescriptor = missingProvisioning.FirstOrDefault(
+                static d => d.ServiceType == typeof(ICompanyProvisioningService));
+            Assert.NotNull(provDescriptor);
+            missingProvisioning.Remove(provDescriptor);
+
+            using ServiceProvider missingProvisioningProvider = missingProvisioning.BuildServiceProvider();
+            Assert.Throws<InvalidOperationException>(
+                () => LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(missingProvisioningProvider));
+
+            // Replacing FailClosedOperatorRecoveryAuthorizationPolicy with a permissive test double must fail smoke verification.
+            ServiceCollection overriddenP3Policy = new();
+            overriddenP3Policy.AddLedgerDeskDesktop(options, serilogLogger);
+            ServiceDescriptor? p3PolicyDescriptor = overriddenP3Policy.FirstOrDefault(
+                static d => d.ServiceType == typeof(IOperatorRecoveryAuthorizationPolicy));
+            Assert.NotNull(p3PolicyDescriptor);
+            overriddenP3Policy.Remove(p3PolicyDescriptor);
+            overriddenP3Policy.AddSingleton<IOperatorRecoveryAuthorizationPolicy, TestOnlyPermissiveRecoveryPolicy>();
+
+            using ServiceProvider overriddenProvider = overriddenP3Policy.BuildServiceProvider();
+            Assert.Throws<InvalidOperationException>(
+                () => LedgerDesk.Desktop.Composition.ServiceCollectionExtensions.VerifySmokeTestComposition(overriddenProvider));
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T_P101D_03_ProductionDesktopDi_P3ConfirmActivation_FailsClosedWithZeroMutations()
+    {
+        string tempWorkspace = Path.Combine(Path.GetTempPath(), $"ld_p101d_di3_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempWorkspace);
+
+        try
+        {
+            SqliteWorkspaceOptions options = new(tempWorkspace);
+            using Logger serilogLogger = LoggingConfiguration.CreateLogger(options);
+
+            await using ServiceProvider provider = new ServiceCollection()
+                .AddLedgerDeskDesktop(options, serilogLogger)
+                .BuildServiceProvider(new ServiceProviderOptions
+                {
+                    ValidateScopes = true,
+                    ValidateOnBuild = true
+                });
+
+            ICompanyProvisioningService provisioningService = provider.GetRequiredService<ICompanyProvisioningService>();
+            string companyId = CompanyIdValidator.CreateNewCompanyId();
+
+            // Provision a company normally (DEC-P101D-04 Option A: offline provisioning succeeds).
+            ProvisionCompanyResult created = await provisioningService.ProvisionCompanyAsync(
+                new ProvisionCompanyRequest
+                {
+                    CompanyId = companyId,
+                    CompanyName = "DI Test Traders Private Limited",
+                    TradeName = "DI Test Traders",
+                    EntityType = PartyEntityType.Company,
+                    GstRegistrationType = GstRegistrationType.Unregistered,
+                    StateCode = "27",
+                    CountryCode = "IN",
+                    DefaultCurrencyCode = "INR",
+                    InvoiceDisplayJson = "{}",
+                    InitialFinancialYearLabel = "FY 2026-27",
+                    InitialFinancialYearStartDate = new DateOnly(2026, 4, 1),
+                    InitialFinancialYearEndDate = new DateOnly(2027, 3, 31),
+                    Reason = "Production DI verification",
+                    OperatorId = "owner-local"
+                });
+
+            Assert.Equal(CompanyProvisioningState.Ready, created.RegistryEntry.ProvisioningState);
+
+            // Inspecting a normally-provisioned Ready company (Shape A only, zero ProvisionRepairAuthorized)
+            // fails closed right in Phase 1 with P3_ALREADY_READY_MISSING_AUTHORIZATION_AUDIT.
+            BusinessRuleViolationException inspectEx = await Assert.ThrowsAsync<BusinessRuleViolationException>(
+                () => provisioningService.InspectP3RecoveryCandidateAsync(companyId));
+
+            Assert.Equal("P3_ALREADY_READY_MISSING_AUTHORIZATION_AUDIT", inspectEx.ErrorCode);
+            Assert.Null(inspectEx.InnerException);
+            Assert.Empty(inspectEx.Data);
+
+            // Production DI-bound FailClosedOperatorRecoveryAuthorizationPolicy unconditionally denies both initial activation and continuation.
+            IOperatorRecoveryAuthorizationPolicy p3Policy = provider.GetRequiredService<IOperatorRecoveryAuthorizationPolicy>();
+            Assert.IsType<FailClosedOperatorRecoveryAuthorizationPolicy>(p3Policy);
+            OperatorRecoveryActor actor = new("owner-local", AuditActorIdentitySource.SelfAttested);
+
+            OperatorRecoveryAuthorizationDecision initialDecision = await p3Policy.AuthorizeInitialActivationAsync(
+                new OperatorRecoveryActivationAuthorizationContext(companyId, actor, "Attempt", new string('a', 64)));
+            Assert.False(initialDecision.IsAuthorized);
+            Assert.False(initialDecision.AuthenticationVerified);
+            Assert.Equal("P3_OPERATOR_AUTHORIZATION_DENIED", initialDecision.DenialErrorCode);
+
+            OperatorRecoveryAuthorizationDecision continuationDecision = await p3Policy.EvaluateRetryContinuationAsync(
+                new OperatorRecoveryContinuationContext(
+                    companyId,
+                    actor,
+                    OriginalAuthorizationAuditLogId: 2L,
+                    OriginalOperatorId: "owner-local",
+                    OriginalIdentitySource: AuditActorIdentitySource.SelfAttested,
+                    OriginalAuthenticationVerified: false,
+                    OriginalAuthorizationMechanism: "Test",
+                    IsAlreadyReadyReconciliation: true));
+            Assert.False(continuationDecision.IsAuthorized);
+            Assert.False(continuationDecision.AuthenticationVerified);
+            Assert.Equal("P3_CONTINUATION_POLICY_REJECTED", continuationDecision.DenialErrorCode);
+        }
+        finally
+        {
+            if (Directory.Exists(tempWorkspace))
+            {
+                Directory.Delete(tempWorkspace, recursive: true);
+            }
+        }
+    }
+
     private sealed class TestOnlyPermissivePrivilegePolicy : IFinancialYearPrivilegePolicy
     {
         public Task<FinancialYearPrivilegeDecision> AuthorizeReopenAsync(
@@ -579,6 +784,23 @@ public sealed class CompositionRootAndLoggingTests
             Task.FromResult(FinancialYearPrivilegeDecision.Authorized(
                 authenticationVerified: true,
                 identitySource: "TestOnlyPolicy"));
+    }
+
+    private sealed class TestOnlyPermissiveRecoveryPolicy : IOperatorRecoveryAuthorizationPolicy
+    {
+        public Task<OperatorRecoveryAuthorizationDecision> AuthorizeInitialActivationAsync(
+            OperatorRecoveryActivationAuthorizationContext context,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(OperatorRecoveryAuthorizationDecision.Authorized(
+                authenticationVerified: true,
+                authorizationMechanism: "TestOnlyRecoveryPolicy"));
+
+        public Task<OperatorRecoveryAuthorizationDecision> EvaluateRetryContinuationAsync(
+            OperatorRecoveryContinuationContext context,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult(OperatorRecoveryAuthorizationDecision.Authorized(
+                authenticationVerified: true,
+                authorizationMechanism: "TestOnlyRecoveryPolicy"));
     }
 }
 
