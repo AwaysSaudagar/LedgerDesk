@@ -1875,11 +1875,8 @@ public sealed partial class CompanyProvisioningService : ICompanyProvisioningSer
             "PROVISIONING_OPERATOR_ID_REQUIRED",
             "OperatorId");
 
-        string rawReason = string.IsNullOrWhiteSpace(request.Reason)
-            ? "InitialCompanyProvisioning"
-            : request.Reason;
         string reason = ValidateAuditTextField(
-            rawReason,
+            request.Reason,
             MaxReasonLength,
             "PROVISIONING_REASON_REQUIRED",
             "Reason");

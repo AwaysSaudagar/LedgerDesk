@@ -67,7 +67,7 @@ public sealed record ProvisionCompanyRequest
 
     public required string OperatorId { get; init; }
 
-    public string Reason { get; init; } = "InitialCompanyProvisioning";
+    public required string Reason { get; init; }
 }
 
 /// <summary>

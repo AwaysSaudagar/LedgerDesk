@@ -371,16 +371,33 @@ public sealed class CompanyProvisioningServiceTests
                     CompanyIdValidator.CreateNewCompanyId(),
                     fyLabel: new string('A', 65))));
 
-        // Invalid OperatorId / Reason (blank OperatorId, control char or over-length Reason) rejected pre-lock.
+        // Invalid OperatorId / Reason (null, empty, whitespace-only, control char, or over-length) rejected pre-lock.
         await Assert.ThrowsAsync<ApplicationValidationException>(
             () => harness.Service.ProvisionCompanyAsync(
                 CreateValidRequest(CompanyIdValidator.CreateNewCompanyId(), operatorId: "   ")));
-        await Assert.ThrowsAsync<ApplicationValidationException>(
+
+        foreach (string badReason in new string[] { null!, "", "   ", " \t " })
+        {
+            ApplicationValidationException reasonEx = await Assert.ThrowsAsync<ApplicationValidationException>(
+                () => harness.Service.ProvisionCompanyAsync(
+                    CreateValidRequest(CompanyIdValidator.CreateNewCompanyId(), reason: badReason)));
+            Assert.Equal("PROVISIONING_REASON_REQUIRED", reasonEx.ErrorCode);
+            Assert.Equal("Reason", reasonEx.FieldName);
+            Assert.Null(reasonEx.InnerException);
+            Assert.Empty(reasonEx.Data);
+        }
+
+        ApplicationValidationException ctrlReasonEx = await Assert.ThrowsAsync<ApplicationValidationException>(
             () => harness.Service.ProvisionCompanyAsync(
                 CreateValidRequest(CompanyIdValidator.CreateNewCompanyId(), reason: "bad\u0007reason")));
-        await Assert.ThrowsAsync<ApplicationValidationException>(
+        Assert.Equal("AUDIT_METADATA_INVALID", ctrlReasonEx.ErrorCode);
+        Assert.Equal("Reason", ctrlReasonEx.FieldName);
+
+        ApplicationValidationException longReasonEx = await Assert.ThrowsAsync<ApplicationValidationException>(
             () => harness.Service.ProvisionCompanyAsync(
                 CreateValidRequest(CompanyIdValidator.CreateNewCompanyId(), reason: new string('R', 501))));
+        Assert.Equal("AUDIT_METADATA_INVALID", longReasonEx.ErrorCode);
+        Assert.Equal("Reason", longReasonEx.FieldName);
 
         Assert.False(File.Exists(harness.Options.RegistryDatabasePath));
 
@@ -1037,6 +1054,70 @@ public sealed class CompanyProvisioningServiceTests
         Assert.Single(await harness.AuditLogRepository.GetByEntityAsync(shapeAId, "CompanyProvisioning", shapeAId));
     }
 
+    [Fact]
+    public async Task ProvisionCompanyAsync_MandatoryReason_RejectsNullEmptyAndWhitespaceBeforeLock_AndPreservesExplicitNormalizedReasonInProvisionSeededAudit()
+    {
+        using ProvisioningTestHarness harness = new(BaseSeedUtc);
+        CountingWorkspaceLock spyLock = new(harness.WorkspaceLock);
+        CompanyProvisioningService serviceWithSpyLock = harness.CreateService(workspaceLockOverride: spyLock);
+
+        // 1. Null, empty, and whitespace-only reasons MUST fail closed BEFORE acquiring IWorkspaceLock or creating any DB files.
+        string[] blankReasons = [null!, "", "   ", "  \t  "];
+        foreach (string blankReason in blankReasons)
+        {
+            string rejectedId = CompanyIdValidator.CreateNewCompanyId();
+            ProvisionCompanyRequest invalidReq = CreateValidRequest(rejectedId, reason: blankReason);
+
+            ApplicationValidationException ex = await Assert.ThrowsAsync<ApplicationValidationException>(
+                () => serviceWithSpyLock.ProvisionCompanyAsync(invalidReq));
+
+            Assert.Equal("PROVISIONING_REASON_REQUIRED", ex.ErrorCode);
+            Assert.Equal("Reason", ex.FieldName);
+            Assert.Null(ex.InnerException);
+            Assert.Empty(ex.Data);
+            Assert.Equal(0, spyLock.AcquireCallCount);
+            Assert.False(File.Exists(harness.Options.RegistryDatabasePath));
+            Assert.False(File.Exists(harness.Options.PathGuard.GetCompanyDatabasePath(rejectedId)));
+        }
+
+        // 2. Control characters and over-length reasons MUST also fail closed BEFORE lock acquisition.
+        ApplicationValidationException controlEx = await Assert.ThrowsAsync<ApplicationValidationException>(
+            () => serviceWithSpyLock.ProvisionCompanyAsync(
+                CreateValidRequest(CompanyIdValidator.CreateNewCompanyId(), reason: "Line1\nLine2")));
+        Assert.Equal("AUDIT_METADATA_INVALID", controlEx.ErrorCode);
+        Assert.Equal("Reason", controlEx.FieldName);
+        Assert.Equal(0, spyLock.AcquireCallCount);
+
+        ApplicationValidationException tooLongEx = await Assert.ThrowsAsync<ApplicationValidationException>(
+            () => serviceWithSpyLock.ProvisionCompanyAsync(
+                CreateValidRequest(CompanyIdValidator.CreateNewCompanyId(), reason: new string('X', 501))));
+        Assert.Equal("AUDIT_METADATA_INVALID", tooLongEx.ErrorCode);
+        Assert.Equal("Reason", tooLongEx.FieldName);
+        Assert.Equal(0, spyLock.AcquireCallCount);
+        Assert.False(File.Exists(harness.Options.RegistryDatabasePath));
+
+        // 3. Valid explicit caller-supplied reason (with surrounding spaces and decomposed Unicode e + U+0301)
+        //    is trimmed + NFC-normalized and preserved verbatim in the ProvisionSeeded audit record.
+        string validCompanyId = CompanyIdValidator.CreateNewCompanyId();
+        const string rawExplicitReason = "  Initial onboarding for Cafe\u0301 Books FY26  ";
+        const string expectedNormalizedReason = "Initial onboarding for Caf\u00E9 Books FY26";
+
+        ProvisionCompanyResult provisioned = await serviceWithSpyLock.ProvisionCompanyAsync(
+            CreateValidRequest(validCompanyId, companyName: "Cafe Books Pvt Ltd", reason: rawExplicitReason));
+
+        Assert.Equal(CompanyProvisioningState.Ready, provisioned.RegistryEntry.ProvisioningState);
+        Assert.True(spyLock.AcquireCallCount >= 1);
+
+        IReadOnlyList<AuditLogRecord> audits = await harness.AuditLogRepository.GetByEntityAsync(
+            validCompanyId,
+            "CompanyProvisioning",
+            validCompanyId);
+        AuditLogRecord seedAudit = Assert.Single(audits);
+        Assert.Equal("ProvisionSeeded", seedAudit.Operation);
+        Assert.Equal(expectedNormalizedReason, seedAudit.Reason);
+        Assert.Equal("owner-local", seedAudit.OperatorId);
+    }
+
     private static ProvisionCompanyRequest CreateValidRequest(
         string companyId,
         string companyName = "Test Enterprise Pvt Ltd",
@@ -1129,6 +1210,21 @@ public sealed class CompanyProvisioningServiceTests
                     authenticationVerified: context.RetryActor.IdentitySource == AuditActorIdentitySource.AuthenticatedUser,
                     authorizationMechanism: "TestOnlyVerifiedRecoveryPolicy")
                 : OperatorRecoveryAuthorizationDecision.Denied("P3_CONTINUATION_POLICY_REJECTED", "TestOnlyVerifiedRecoveryPolicy"));
+    }
+
+    private sealed class CountingWorkspaceLock(IWorkspaceLock inner) : IWorkspaceLock
+    {
+        private int _acquireCallCount;
+
+        public int AcquireCallCount => Volatile.Read(ref _acquireCallCount);
+
+        public bool OwnsActiveHandle(IWorkspaceLockHandle handle) => inner.OwnsActiveHandle(handle);
+
+        public Task<IWorkspaceLockHandle> AcquireAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _acquireCallCount);
+            return inner.AcquireAsync(timeout, cancellationToken);
+        }
     }
 
     private sealed class CommitUncertainInjectingUowFactory(
@@ -1331,9 +1427,10 @@ public sealed class CompanyProvisioningServiceTests
         internal CompanyProvisioningService CreateService(
             IOperatorRecoveryAuthorizationPolicy? recoveryPolicy = null,
             ProvisioningFaultHook? faultHook = null,
-            IUnitOfWorkFactory? uowFactoryOverride = null) =>
+            IUnitOfWorkFactory? uowFactoryOverride = null,
+            IWorkspaceLock? workspaceLockOverride = null) =>
             new(
-                WorkspaceLock,
+                workspaceLockOverride ?? WorkspaceLock,
                 RecoveryService,
                 MigrationRunner,
                 uowFactoryOverride ?? UnitOfWorkFactory,
